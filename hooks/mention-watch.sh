@@ -184,7 +184,7 @@ done
 OWNER_DM='def owner_dm: ((.kind == "dm" or ((.kind == "reminder"
     or .kind == "watch-met") and (.settings.where? // "") == "dm"))
     and (.settings.speaker? // "") == "owner") or .kind == "proactive";'
-queue=$(jq -c 'if type == "array" then . else [] end' "$QUEUE" \
+queue=$(jq -c 'if type == "array" then map(select(.kind == "dm" or .privacy_mention_only == true or .kind == "reminder" or .kind == "watch")) else [] end' "$QUEUE" \
     2>/dev/null) || queue='[]'
 [ -n "$queue" ] || queue='[]'
 all_nonces='{}'
