@@ -343,6 +343,17 @@ if [ "$nowner" -eq 0 ]; then
         ndue=$ncmd
     fi
 fi
+# Give each memory-bearing member invocation its own worker context.
+# Deferred items are not leased until a later wake.
+if [ "$nowner" -eq 0 ] && [ "$ncmd" -eq 0 ]; then
+    member_item=$(printf '%s' "$due" | jq -c '[.[] | select(
+        .member_memory_scope? | type == "string")][:1]')
+    if [ "$(printf '%s' "$member_item" | jq 'length')" -gt 0 ]; then
+        due=$member_item
+        ndue=1
+    fi
+fi
+
 # A wake of owner DMs only carries each item's owner_dm_nonce (the
 # capability every outbox item for an owner DM must echo; PROTOCOL.md).
 # The monitor keeps the nonces out of the queue file, in a private file
@@ -409,5 +420,15 @@ else
     persona_args=(--argjson persona null)
 fi
 
-payload=$(printf '%s' "$due" | jq -c "${persona_args[@]}" --argjson nonces "$nonces" --argjson cmds "$cmds" --argjson rn "$reply_nonces" '{count: length, persona: $persona, items: [.[] | {message_id, channel_id, channel_name, kind, author, author_id, content, media, documents, unviewable, history, may_generate, owner_command, reply_to, burst, burst_fragments, from_bot, bot_turns, participants, follow_up, settings, watches, reminder, proactive} + (if $nonces[.message_id] then {owner_dm_nonce: $nonces[.message_id]} else {} end) + (if .owner_command == true and $cmds[.message_id] then {owner_command_nonce: $cmds[.message_id]} else {} end) + (if $rn[.message_id] then {reply_nonce: $rn[.message_id]} else {} end)]}')
+# Only the selected member's scope is copied into the wake payload.
+# Use a file argument rather than passing the whole store in argv.
+memory_args=(--argjson mm '[{}]')
+if [ -e "$PKG_DIR/member_memory.json" ]; then
+    if jq -e 'type == "object"' "$PKG_DIR/member_memory.json" >/dev/null 2>&1; then
+        memory_args=(--slurpfile mm "$PKG_DIR/member_memory.json")
+    else
+        memory_args=(--argjson mm '[null]')
+    fi
+fi
+payload=$(printf '%s' "$due" | jq -c "${persona_args[@]}" "${memory_args[@]}" --argjson now "$now" --argjson nonces "$nonces" --argjson cmds "$cmds" --argjson rn "$reply_nonces" '{count: length, persona: $persona, items: [.[] | {message_id, channel_id, channel_name, kind, author, author_id, content, media, documents, unviewable, history, may_generate, owner_command, reply_to, burst, burst_fragments, from_bot, bot_turns, participants, follow_up, settings, watches, reminder, proactive} + (if (.member_memory_scope? | type == "string") then (.member_memory_scope as $key | ($mm[0][$key] // {}) as $m | {member_memory: (if $m.disabled then [] else ($m.facts // []) end), member_recent: (if $m.disabled then [] else (($m.recent[.channel_id] // []) | map(select(.at <= $now and ($now - .at) < 86400)) | .[-8:]) end), member_memory_enabled: ($mm[0] != null and (.member_memory_eligible == true) and (($m.disabled // false) | not)), member_memory_command: .member_memory_command}) else {} end) + (if $nonces[.message_id] then {owner_dm_nonce: $nonces[.message_id]} else {} end) + (if .owner_command == true and $cmds[.message_id] then {owner_command_nonce: $cmds[.message_id]} else {} end) + (if $rn[.message_id] then {reply_nonce: $rn[.message_id]} else {} end)]}')
 wake "muse-discord mentions pending" "$payload"

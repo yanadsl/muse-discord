@@ -8,7 +8,19 @@ history. Existing Discord embeds on the tagged message and its reply ancestors
 are included as untrusted metadata (title, description, fields, source URL)
 and supported media through the existing safe media downloader. Ancestors
 are fetched at invocation time; no MESSAGE_UPDATE listener is used.
-Private messages retain upstream behavior. A reply without a ping
+Private messages retain upstream behavior.
+
+Human non-owner members can build separate memory from directly tagged
+messages: up to 30 non-sensitive preference facts per server/member, and
+up to eight recent user/bot text exchanges per server/member/channel
+within 24 hours. No ambient channel history is collected. Recent turns
+with third-party reply context, attachments or previews are not saved.
+Tag the bot with `memory off`, `forget me` or `清除我的記憶` to clear
+and disable both memories in that server; `memory on` or
+`開啟我的記憶` enables them again. The local `member_memory.json` is
+excluded from Git and written with mode 0600. Workers receive only the
+current member's context; this is not OS-level isolation from an
+untrusted worker. Public replies are still visible to the channel. A reply without a ping
 is not a trigger. Discord keyword monitoring, proactive outreach,
 arbitrary channel history reads and upstream update notices are disabled.
 

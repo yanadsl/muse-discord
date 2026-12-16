@@ -116,7 +116,7 @@ def problems(item):
             out.append(f"{field} is not a Discord id")
     if item.get("text") is not None and not isinstance(item["text"], str):
         out.append("text is not a string")
-    for field in ("parts", "reactions", "attachments"):
+    for field in ("parts", "reactions", "attachments", "member_remember"):
         value = item.get(field)
         if value is not None and not (
                 isinstance(value, list)

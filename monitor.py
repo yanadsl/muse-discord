@@ -3446,6 +3446,161 @@ def save_facts(state, item, t):
     state["remembered_day"] = {"day": today, "n": n + len(lines)}
 
 
+# Guild member memory is separate from the owner's MEMORY.md.
+MEMBER_MEMORY_FILE = os.path.join(BASE_DIR, "member_memory.json")
+MEMBER_MEMORY_MAX_FACTS = 30
+MEMBER_MEMORY_ROUNDS = 8
+MEMBER_MEMORY_TTL = 86400
+
+
+def member_memory_scope(gid, uid):
+    if not _is_snowflake(gid) or not _is_snowflake(uid):
+        return None
+    if str(uid) in OWNER_USER_IDS:
+        return None
+    return str(gid) + ":" + str(uid)
+
+
+def member_memory_command(content):
+    bid = str(BOT_ID or "")
+    if not bid.isdigit():
+        return None
+    text = re.sub(r"<@!?" + re.escape(bid) + r">", "", content or "")
+    text = " ".join(text.split()).casefold()
+    if text in ("memory off", "forget me", "clear my memory",
+                "清除我的記憶", "關閉我的記憶", "忘記我"):
+        return "off"
+    if text in ("memory on", "enable my memory", "開啟我的記憶"):
+        return "on"
+    return None
+
+
+def member_memory_control(key, command, mid):
+    if command not in ("on", "off") or not _is_snowflake(mid):
+        return "unavailable"
+    try:
+        db = _read_json(MEMBER_MEMORY_FILE)
+        if db is None:
+            return "unavailable"
+        rec = db.get(key) or {}
+        if int(rec.get("control_id") or 0) >= int(mid):
+            return "off" if rec.get("disabled") else "on"
+        db[key] = {"disabled": command == "off", "control_id": str(mid),
+                   "facts": [], "recent": {}}
+        atomic_write(MEMBER_MEMORY_FILE, db, mode=0o600)
+        return command
+    except Exception as e:
+        print(f"Member memory control failed ({type(e).__name__}).", flush=True)
+        return "unavailable"
+
+
+def member_memory_candidates(content, proposed):
+    """Exact excerpts only; semantic selection is the worker's job."""
+    if not isinstance(proposed, list):
+        return []
+    own = " ".join((content or "").split())
+    result = []
+    for value in proposed[:3]:
+        if not isinstance(value, str):
+            continue
+        fact = " ".join(value.split())
+        if (not fact or len(fact) > 180 or fact not in own
+                or fact in result
+                or any(x in fact for x in ("<@", "<#", "://", "www.",
+                                            chr(96), ">", '"', "「", "」"))
+                or secret_in(fact) or is_suspicious(fact)):
+            continue
+        result.append(fact)
+    return result
+
+
+def prune_member_memory(db, now):
+    """Remove expired short-term turns; retain opt-outs and durable facts."""
+    for key, rec in list(db.items()):
+        if not isinstance(rec, dict):
+            continue
+        recent = rec.get("recent") or {}
+        if not isinstance(recent, dict):
+            recent = {}
+        rec["recent"] = {
+            cid: [t for t in turns if isinstance(t, dict)
+                  and isinstance(t.get("at"), (int, float))
+                  and 0 <= now - t["at"] < MEMBER_MEMORY_TTL][-MEMBER_MEMORY_ROUNDS:]
+            for cid, turns in recent.items() if isinstance(turns, list)
+        }
+        rec["recent"] = {cid: turns for cid, turns in rec["recent"].items()
+                         if turns}
+        if not rec.get("facts") and not rec["recent"] and not rec.get("control_id"):
+            db.pop(key, None)
+
+
+def sweep_member_memory():
+    try:
+        db = _read_json(MEMBER_MEMORY_FILE)
+        if not db:
+            return
+        before = json.dumps(db)
+        prune_member_memory(db, time.time())
+        if json.dumps(db) != before:
+            atomic_write(MEMBER_MEMORY_FILE, db, mode=0o600)
+    except Exception as e:
+        print(f"Member memory cleanup failed ({type(e).__name__}).", flush=True)
+
+
+def save_member_memory(state, item, qid, index, parts):
+    """Only successfully sent replies to verified, still-open human tags."""
+    if not qid or item.get("silent") or not parts:
+        return
+    try:
+        if qid not in index["channels"] or str(item.get("item")) != str(qid):
+            return
+        q = next((q for q in load_queue()
+                  if str(q.get("message_id")) == str(qid)), None)
+        if (not q or q.get("kind") != "mention" or q.get("from_bot")
+                or q.get("privacy_mention_only") is not True
+                or q.get("member_memory_eligible") is not True
+                or q.get("member_memory_command")
+                or str(q.get("channel_id")) != str(item.get("channel_id"))):
+            return
+        key = member_memory_scope(q.get("guild_id"), q.get("author_id"))
+        if not key or q.get("member_memory_scope") != key:
+            return
+        want = ((state.get("reply_nonces") or {}).get(str(qid)) or {}).get("nonce")
+        got = item.get("reply_nonce")
+        if not isinstance(want, str) or not isinstance(got, str) or not hmac.compare_digest(want, got):
+            return
+        content = q.get("content") or ""
+        answer = "\n".join(parts)
+        db = _read_json(MEMBER_MEMORY_FILE)
+        if db is None:
+            return
+        now = time.time()
+        prune_member_memory(db, now)
+        rec = db.get(key) or {}
+        if rec.get("disabled") or int(rec.get("control_id") or 0) >= int(qid):
+            return
+        facts = member_memory_candidates(content, item.get("member_remember"))
+        old = [x for x in rec.get("facts", []) if isinstance(x, str)]
+        rec["facts"] = list(dict.fromkeys(old + facts))[-MEMBER_MEMORY_MAX_FACTS:]
+        # Recent conversations never include other channels, raw ancestors,
+        # preview text or attachments. Skip turns involving third-party context.
+        if (q.get("member_recent_eligible") is True
+                and not secret_in(content) and not secret_in(answer)
+                and not is_suspicious(content) and not is_suspicious(answer)):
+            cid = str(q["channel_id"])
+            turns = rec.setdefault("recent", {}).setdefault(cid, [])
+            if not any(t.get("id") == str(qid) for t in turns):
+                turns.append({"id": str(qid), "at": now,
+                              "user": content[:1000], "assistant": answer[:2000]})
+            turns.sort(key=lambda t: int(t["id"]))
+            rec["recent"][cid] = turns[-MEMBER_MEMORY_ROUNDS:]
+        if rec.get("facts") or rec.get("recent") or rec.get("control_id"):
+            db[key] = rec
+            atomic_write(MEMBER_MEMORY_FILE, db, mode=0o600)
+    except Exception as e:
+        print(f"Member memory save failed ({type(e).__name__}).", flush=True)
+
+
 def _queued_owner_dm(state, q):
     """A queue item that is an owner's own DM: from the monitor's record
     of it, else (state.json lost) from the item the monitor wrote, the
@@ -6084,6 +6239,23 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
         item["reply_to"] = reply_ctx
         item["follow_up"] = False
         item["privacy_mention_only"] = True
+        key = None if from_bot or msg.get("webhook_id") else member_memory_scope(
+            guild_id or msg.get("guild_id"), author_id)
+        if key:
+            item["guild_id"] = guild_id or msg.get("guild_id")
+            item["member_memory_scope"] = key
+            item["member_memory_eligible"] = not (
+                is_forwarded(msg) or msg.get("attachments") or msg.get("embeds"))
+            item["member_recent_eligible"] = (
+                item["member_memory_eligible"] and not media and not documents
+                and not any(str(h.get("author_id")) not in
+                            (str(author_id), str(BOT_ID)) for h in chain))
+            command = member_memory_command(content) if item["member_memory_eligible"] else None
+            if command:
+                item["member_memory_command"] = member_memory_control(
+                    key, command, msg["id"])
+                item["member_memory_eligible"] = False
+                item["member_recent_eligible"] = False
     # Reminders and watches: the author's own list, and whether they may
     # set one here (abilities.reminders).
     item["watches"] = watch_card(author_id, guild_id, dm, from_bot, here,
@@ -6203,7 +6375,7 @@ def _outbox_problem(item):
         item[field] = str(value)
     if item.get("text") is not None and not isinstance(item["text"], str):
         return "text is not a string"
-    for field in ("parts", "reactions", "attachments", "remember"):
+    for field in ("parts", "reactions", "attachments", "remember", "member_remember"):
         value = item.get(field)
         if value is not None and not (
                 isinstance(value, list)
@@ -6841,6 +7013,7 @@ def process_outbox(state):
                 _settle(state, item, "replied", replied=True)
                 if not sched:
                     save_facts(state, item, memory_of)
+                    save_member_memory(state, item, qid, index, parts)
             meta = state.get("item_meta", {}).get(qid) if qid else None
             if parts and meta and not meta.get("bot") \
                     and not meta.get("dm") \
@@ -7885,7 +8058,7 @@ def watch_bind(item):
         return f"reminder {fid}: channel_id must be the reminder's channel"
     item["item"] = fid
     for k in ("reply_to", "reactions", "attachments", "standalone",
-              "remember"):
+              "remember", "member_remember"):
         item.pop(k, None)
     if not item.get("silent") and not normalize_parts(item):
         return f"reminder {fid}: the reply needs text"
@@ -9201,6 +9374,7 @@ def main():
                 telemetry_notice()
                 expire_holds(state)
                 sweep_media()
+                sweep_member_memory()
                 sweep_generated()
                 sweep_gen_state(state)
                 prune_gateway_seen(state)
