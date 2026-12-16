@@ -688,7 +688,7 @@ def discover_channels_iter(previous=None):
                     found[cid] = previous[cid]
                 continue  # probing on would only extend the rate limit
             try:
-                api_get(f"/channels/{cid}/messages?limit=1")
+                api_get(f"/channels/{cid}")
             except Exception as e:
                 if not _no_access(e) and cid in previous:
                     found[cid] = previous[cid]  # transient: keep it
@@ -762,7 +762,7 @@ def discover_threads_iter(gid, gname, names_by_id, known_ids,
                 out[tid] = previous[tid]
             continue
         try:
-            api_get(f"/channels/{tid}/messages?limit=1")
+            api_get(f"/channels/{tid}")
         except Exception as e:
             if not _no_access(e) and tid in previous:
                 out[tid] = previous[tid]  # transient: keep it
@@ -792,37 +792,10 @@ def now_snowflake():
 
 
 def seed_channel_seen(cid, cname, state):
-    """Mark a newly discovered channel's current messages as seen so its
-    history is not treated as fresh mentions. Only a channel with no
-    last_seen is seeded: one dropped and re-added by discovery, or an
-    archived thread a new message brought back, keeps its watermark so
-    the poll still reads what arrived in between. When the channel is
-    empty or the read fails, the watermark is "now": the history stays
-    seen and the next message is still new. A brand-new thread (see
-    _NEW_THREADS) is seeded just below its own id instead, so the poll
-    reads every message in it (a forum post's first message has the
-    thread's id)."""
-    brand_new = cid in _NEW_THREADS
+    """Guilds are gateway-only: no history request or REST watermark."""
     _NEW_THREADS.discard(cid)
-    if cid in state["last_seen"]:
-        return
-    if brand_new and _is_snowflake(cid):
-        state["last_seen"][cid] = str(int(cid) - 1)
-        print(f"Tracking new thread #{cname} from its start.", flush=True)
-        return
-    try:
-        msgs = api_get(f"/channels/{cid}/messages?limit=5")
-    except Exception as e:
-        print(f"Init error #{cname}: {e}", flush=True)
-        msgs = None
-    if msgs:
-        newest = max(msgs, key=lambda m: int(m["id"]))
-        state["last_seen"][cid] = newest["id"]
-        print(f"Tracking new channel #{cname} from message "
-              f"{newest['id']}.", flush=True)
-    else:
-        state["last_seen"][cid] = now_snowflake()
-        print(f"Tracking new channel #{cname} from now.", flush=True)
+    state["last_seen"].pop(cid, None)
+
 
 # Prompt-injection / exfiltration patterns. A match means the message is
 # quarantined for the owner's review instead of queued for auto-reply.
@@ -1228,6 +1201,12 @@ def load_state():
     state.setdefault("replied_to", [])
     state.setdefault("rate", {"day": "", "day_count": 0, "users": {}})
     state.setdefault("history", {})
+    # Drop old ambient context and bursts on first boot of this fork.
+    if not state.get("privacy_mention_only"):
+        state["history"] = {}
+        state["pending"] = {}
+        state["last_seen"] = {}
+        state["privacy_mention_only"] = True
     # Leftovers from the removed burst breaker.
     for key in ("breaker", "owner_triggers", "trigger_texts"):
         state.pop(key, None)
@@ -2152,6 +2131,8 @@ _updates_cfg = {"mtime": None, "check": _S0.updates_notify}
 
 
 def updates_enabled():
+    return False  # never offer an upstream update that removes privacy gates
+
     """updates.notify (old layout: updates.check), re-read when
     config.yaml or the overlay changes, so turning it off stops the DMs
     without a restart."""
@@ -4069,11 +4050,69 @@ def trigger_kind(msg, guild_id=None, state=None):
     return trigger_verdict(msg, guild_id, state)[0]
 
 
+def strict_guild_mention(msg, bot_id=None):
+    """A platform mention, including a reply with ping."""
+    bid = bot_id or BOT_ID
+    return bool(bid and _who(msg).get("id") != bid
+                and msg.get("type", 0) in CONVERSATION_TYPES
+                and any(m.get("id") == bid
+                        for m in msg.get("mentions") or []))
+
+
+def strict_guild_payload(msg):
+    """Do not persist embedded third-party messages or forwarded snapshots."""
+    clean = dict(msg)
+    clean.pop("referenced_message", None)
+    clean.pop("message_snapshots", None)
+    return clean
+
+
+def strict_reply_chain(msg):
+    """Only same-channel explicit Reply ancestors, oldest first, max 30."""
+    if not strict_guild_mention(msg):
+        return []
+    channel = str(msg.get("channel_id") or "")
+    guild = str(msg.get("guild_id") or "")
+    if not channel.isdigit():
+        return []
+    seen = {str(msg.get("id") or "")}
+    result = []
+    current = msg
+    for _ in range(30):
+        ref = current.get("message_reference") or {}
+        mid = str(ref.get("message_id") or "")
+        if (not mid.isdigit() or mid in seen
+                or ref.get("type", 0) != 0
+                or current.get("type") != 19
+                or str(ref.get("channel_id") or channel) != channel
+                or (ref.get("guild_id") and
+                    str(ref["guild_id"]) != guild)):
+            break
+        seen.add(mid)
+        try:
+            parent = api_get(f"/channels/{channel}/messages/{mid}")
+        except Exception:
+            break
+        if (not isinstance(parent, dict)
+                or str(parent.get("id")) != mid
+                or str(parent.get("channel_id")) != channel
+                or (parent.get("guild_id") and
+                    str(parent["guild_id"]) != guild)):
+            break
+        author = _who(parent)
+        result.append({"id": mid, "author": author.get("username", "?"),
+                       "author_id": author.get("id"),
+                       "bot": is_bot_author(author),
+                       "text": (parent.get("content") or "")[:2000],
+                       "ts": parent.get("timestamp")})
+        current = parent
+    return list(reversed(result))
+
+
 def addresses_bot(msg):
     """Direct address as bot.respond_to defines it: a platform @mention
     or a Discord reply to the bot."""
-    return ("mention" in RESPOND_TO and is_mention(msg)) \
-        or ("reply_to_bot" in RESPOND_TO and is_reply_to_bot(msg))
+    return strict_guild_mention(msg)
 
 
 def trigger_verdict(msg, guild_id=None, state=None):
@@ -4100,9 +4139,7 @@ def trigger_verdict(msg, guild_id=None, state=None):
                       if direct else None)
     if is_bot_author(author) and here["who.bots"] == "ignore":
         return None, "who.bots: ignore" if direct else None
-    if not direct and not (state is not None
-                           and replies == "conversational"
-                           and follow_up_open(state, msg)):
+    if not direct:
         return None, None
     if not who_allows(msg, gid, here):
         return None, ("not allowed by who.allow / who.ignore"
@@ -4186,7 +4223,12 @@ def stage_trigger(state, msg, cname, guild_id, kind, dm=False):
     each matured burst into a single queue item. A second trigger from the
     same author while a burst is open becomes a fragment of it."""
     author_id = _who(msg).get("id")
-    key = f"{msg['channel_id']}:{author_id}"
+    if not dm:
+        if not strict_guild_mention(msg):
+            return
+        msg = strict_guild_payload(msg)
+    key = (f"{msg['channel_id']}:{author_id}" if dm
+           else f"{msg['channel_id']}:{msg['id']}")
     pending = state.setdefault("pending", {})
     if key in pending:
         entry = pending[key]
@@ -5451,45 +5493,8 @@ def prune_gateway_seen(state):
 
 
 def check_channel(channel_id, channel_name, state, guild_id=None):
-    """Check for new messages in a channel and stage its triggers (see
-    stage_found). Returns the (msg, kind) pairs staged (kind as in
-    trigger_kind). Messages the gateway already handled are skipped."""
-    last_seen = state["last_seen"].get(channel_id)
-    if not last_seen:
-        # Never seeded (discovery normally does it): history is history.
-        seed_channel_seen(channel_id, channel_name, state)
-        return []
-
-    # 100 (Discord's max) so the poll keeps up with busy channels: it now
-    # re-reads every message the gateway delivered since the last poll.
-    params = {"limit": 100, "after": last_seen}
-
-    query = urllib.parse.urlencode(params)
-    try:
-        messages = api_get(f"/channels/{channel_id}/messages?{query}")
-    except Exception as e:
-        print(f"Error reading #{channel_name}: {e}", flush=True)
-        return []
-
-    if not messages:
-        return []
-
-    record_history(state, channel_id, messages)
-
-    newest = max(messages, key=lambda m: int(m["id"]))
-    gw_done = set(state.get("gw_seen", {}).get(channel_id, ()))
-    advance_rest_watermark(state, channel_id, newest["id"])
-
-    triggers = []
-    for msg in sorted(messages, key=lambda m: int(m["id"])):
-        if msg["id"] in gw_done:
-            continue  # the gateway path already handled it
-        kind = classify_message(state, msg, channel_name, guild_id)
-        if kind:
-            stage_found(state, msg, channel_name, guild_id, kind)
-            triggers.append((msg, kind))
-
-    return triggers
+    """Guild polling is deliberately disabled in this privacy fork."""
+    return []
 
 
 # Message types people write: DEFAULT and REPLY. Everything else in a
@@ -5516,7 +5521,8 @@ def classify_message(state, msg, channel_name, guild_id=None):
     author = _who(msg)
     if author.get("id") == BOT_ID:
         return None  # the bot's own messages: never triggers or fragments
-    watch_scan(msg, guild_id)  # Discord watches (cheap; never raises)
+    if not strict_guild_mention(msg):
+        return None
     TM.count("messages_seen")
     if is_bot_author(author) and settings().get(
             "who.bots", scope_for(guild_id, msg.get("channel_id"))) \
@@ -5524,8 +5530,6 @@ def classify_message(state, msg, channel_name, guild_id=None):
         if addresses_bot(msg):
             note_refused(msg, channel_name, "who.bots: ignore")
         return None
-    if hold_fragment(state, msg.get("channel_id"), msg):
-        return None  # folded into a burst already being coalesced
     kind, refusal = trigger_verdict(msg, guild_id, state)
     if refusal:
         note_refused(msg, channel_name, refusal)
@@ -5787,6 +5791,12 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
     the queue. follow_up: staged from a conversational follow-up window
     (the item says follow_up: true unless some message of the burst
     addresses the bot directly). Returns True if queued."""
+    if not dm:
+        if not strict_guild_mention(msg):
+            return False
+        msg = strict_guild_payload(msg)
+        fragments = []
+        follow_up = False
     fragments = [f for f in (fragments or []) if f["id"] != msg["id"]]
     if any(q["message_id"] == msg["id"] for q in queue):
         return False
@@ -5804,7 +5814,8 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
                            channel_id=msg.get("channel_id"),
                            author=author_name, author_id=author_id)
         return False
-    chan_hist = state.get("history", {}).get(msg["channel_id"], [])
+    chan_hist = (state.get("history", {}).get(msg["channel_id"], [])
+                 if dm else [])
     from_bot = is_bot_author(msg.get("author"))
     bot_turns = bot_run_length(chan_hist, msg)
     scope = scope_for(guild_id, msg["channel_id"], dm)
@@ -5869,7 +5880,14 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
         unviewable += uv
 
     # 3b. Whose message the trigger replies to, if anyone's.
-    reply_ctx = get_reply_context(msg)
+    chain = [] if dm else strict_reply_chain(msg)
+    reply_ctx = get_reply_context(msg) if dm else None
+    if chain:
+        parent = chain[-1]
+        reply_ctx = {"author": parent["author"],
+                     "author_id": parent["author_id"],
+                     "content": parent["text"],
+                     "is_bot": parent["author_id"] == BOT_ID}
 
     # 3c. The worker reads extracted document text and the replied-to
     #     message as well as the message itself, so they get the same
@@ -5882,6 +5900,8 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
         if reply_ctx and not reply_ctx.get("is_bot"):
             extra_texts.append(("replied-to message",
                                 reply_ctx.get("content") or ""))
+        extra_texts += [("reply ancestor", h["text"]) for h in chain
+                        if h["author_id"] != BOT_ID]
         for where, text in extra_texts:
             matched = is_suspicious(text)
             if matched:
@@ -5889,8 +5909,9 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
                 return False
 
     # 4. Recent history, without the burst itself.
-    history = [h for h in chan_hist
-               if h["id"] not in burst_ids][-HISTORY_ATTACHED:]
+    history = ([h for h in chan_hist
+                if h["id"] not in burst_ids][-HISTORY_ATTACHED:]
+               if dm else chain)
 
     # 5. Generation permission (media.*) and plugin gates. may_generate
     #    is permission, not a decision: the worker judges whether
@@ -5965,6 +5986,11 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
                                   msg["channel_id"], exchange),
     }
     item.update(extra)
+    if not dm:
+        item["history"] = chain
+        item["reply_to"] = reply_ctx
+        item["follow_up"] = False
+        item["privacy_mention_only"] = True
     # Reminders and watches: the author's own list, and whether they may
     # set one here (abilities.reminders).
     item["watches"] = watch_card(author_id, guild_id, dm, from_bot, here,
@@ -6000,7 +6026,7 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
     reply_nonce_mint(state, msg["id"])
     print(f"Queued {item['kind']}{' (follow-up)' if item['follow_up'] else ''}"
           f" from {msg['author'].get('username')} in "
-          f"{cname}{burst_note}: {content[:80]}", flush=True)
+          f"{cname}{burst_note}", flush=True)
     # (Typing comes from the typing thread, via typing_refresh.)
     ledger_record_many(burst_ids, "queued",
                        channel_id=msg.get("channel_id"),
@@ -7137,6 +7163,9 @@ def _watch_schedule(state, item, index):
     gid = None if dm else (meta.get("guild_id")
                            or (CHANNELS.get(cid) or {}).get("guild_id"))
     changes = item["schedule"]["changes"]
+    if any(c.get("op") == "add" and c.get("check") not in
+           (None, "time", "web") for c in changes):
+        return ("reject", "Discord message watches are disabled in this fork")
     fresh = None   # decided on this pass (not read back)
     try:
         if meta.get("bot"):
@@ -7775,6 +7804,8 @@ def watch_fire_target(state, fire):
     request still there, else the requester's newest message in the
     place, else None (a plain message). Worked out once and kept with
     the fire, so a retried send has the same nonce."""
+    if not fire.get("dm"):
+        return None  # guild reminders must not read unrelated messages
     if "target" in fire:
         return fire["target"]
     cid, uid = fire["channel_id"], fire["requester"]
@@ -7890,7 +7921,7 @@ GATEWAY_QUERY = "/?v=10&encoding=json"
 # GUILD_MESSAGE_TYPING | DIRECT_MESSAGE_TYPING for the early burst flush
 # (burst_quiet). The typing intents are not privileged.
 GATEWAY_INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15) \
-    | (1 << 11) | (1 << 14)
+    | (1 << 14)
 # Close codes after which reconnecting cannot help. 4004: the token was
 # rejected (exit; the watchdog alerts). 4010-4014: shard, API version, or
 # intents problems that need a code or portal fix: realtime ingest
@@ -8039,6 +8070,11 @@ async def _gateway_run(token, inbox, status):
                             # main loop classifies and dedupes; the REST poll
                             # remains the gap-repair fallback.
                             m = pkt["d"]
+                            if m.get("guild_id"):
+                                bid = (status.get("user") or {}).get("id")
+                                if not strict_guild_mention(m, bid):
+                                    continue
+                                m = strict_guild_payload(m)
                             inbox.put(m)
                             status["last_event"] = time.time()
                             wake = status.get("wake")
@@ -8127,6 +8163,8 @@ def drain_gateway(state, inbox, channels):
         cid = m.get("channel_id")
         if not cid:
             continue
+        if m.get("guild_id") and not strict_guild_mention(m):
+            continue
         # Recorded even when the poll got here first: the burst holding
         # this message needs to know when its author last spoke.
         note_activity(cid, _who(m).get("id"), m["id"])
@@ -8166,7 +8204,6 @@ def drain_gateway(state, inbox, channels):
                         ch.get("permission_overwrites") or []
                 channels[cid] = info
             cname = channel_display(info)
-            record_history(state, cid, [m])
             note_gateway_seen(state, cid, m["id"])
             kind = classify_message(state, m, cname, gid)
             if kind:
@@ -8240,7 +8277,7 @@ def sweep_mentions(state, queue, channels, dms=True):
                    for dm_id, name in DM_CHANNELS.items()] if dms else []
     now = time.time()
     changed = False
-    for cid, info in list(channels.items()) + dm_channels:
+    for cid, info in dm_channels:
         dm = bool(info.get("dm"))
         cname = "DM with " + info["name"] if dm else channel_display(info)
         try:
@@ -8495,7 +8532,7 @@ def poll_targets():
     if BOT_USER_ID is None:
         return []
     targets = [("dms",)] if dm_poll_user_ids() else []
-    return targets + [("channel", cid) for cid in CHANNELS]
+    return targets
 
 
 class PollRotation:
@@ -8568,7 +8605,7 @@ class SweepPass:
     name = "Sweep"
 
     def __init__(self, channel_ids):
-        self.targets = [None] + list(channel_ids)  # None: the DMs
+        self.targets = [None]  # DM recovery only
         self.pos = 0
 
     def done(self):
@@ -8885,7 +8922,7 @@ def main():
             print(f"Reminders and watches error: {e}", flush=True)
 
         try:
-            PRO.tick(state)  # the heartbeat: reaching out on its own
+            pass  # proactive messages disabled in the privacy fork
         except Exception as e:
             print(f"Proactive error: {e}", flush=True)
 
