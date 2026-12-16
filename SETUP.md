@@ -19,7 +19,7 @@ Never print, repeat or log the bot token (step 3 says how it travels).
 ## Step 1: Get the code (you)
 
 ```bash
-git clone --branch privacy-mention-only https://github.com/yanadsl/muse-discord ~/muse-discord
+git clone https://github.com/yanadsl/muse-discord ~/muse-discord
 cd ~/muse-discord && bash bin/install.sh
 ```
 
