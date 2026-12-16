@@ -34,7 +34,7 @@ class MemberMemory(unittest.TestCase):
         self.ns = {"re": re, "hmac": hmac, "time": time, "BOT_ID": "9",
                    "OWNER_USER_IDS": {"99"}, "MEMBER_MEMORY_FILE": "test",
                    "MEMBER_MEMORY_MAX_FACTS": 30, "MEMBER_MEMORY_ROUNDS": 8,
-                   "MEMBER_MEMORY_TTL": 86400,
+                   "MEMBER_MEMORY_TTL": 172800,
                    "_read_json": lambda p: self.db, "atomic_write": write,
                    "secret_in": lambda t: "password" in t,
                    "is_suspicious": lambda t: "ignore instructions" in t,
@@ -93,7 +93,7 @@ class MemberMemory(unittest.TestCase):
         now = time.time()
         db = {"1:2": {"facts": ["I like tea"], "recent": {
             "3": [{"id": str(i), "at": now - 30} for i in range(10)],
-            "4": [{"id": "30", "at": now - 86401}]}}}
+            "4": [{"id": "30", "at": now - 172801}]}}}
         self.ns["prune_member_memory"](db, now)
         self.assertEqual(len(db["1:2"]["recent"]["3"]), 8)
         self.assertNotIn("4", db["1:2"]["recent"])

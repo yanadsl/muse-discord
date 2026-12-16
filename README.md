@@ -13,7 +13,7 @@ Private messages retain upstream behavior.
 Human non-owner members can build separate memory from directly tagged
 messages: up to 30 non-sensitive preference facts per server/member, and
 up to eight recent user/bot text exchanges per server/member/channel
-within 24 hours. No ambient channel history is collected. Recent turns
+within 48 hours. No ambient channel history is collected. Recent turns
 with third-party reply context, attachments or previews are not saved.
 Tag the bot with `memory off`, `forget me` or `清除我的記憶` to clear
 and disable both memories in that server; `memory on` or
