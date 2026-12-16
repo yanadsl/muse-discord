@@ -103,6 +103,7 @@ an item no longer in the queue is refused. Item fields:
 | `owner_command` | True only when stamped from an owner's verified id (Owner commands) |
 | `burst`, `burst_fragments` | A coalesced burst: `[{message_id, content, timestamp}]` |
 | `reply_to` | The message the trigger replied to: `{author, author_id, content, is_bot}`, else null |
+| `reply_context_status` | Tagged guild Replies only: `{state, count, reason, snapshots, fetched}`. `available` means usable Reply contexts were retrieved, `partial` means some were unavailable, and `unavailable` means none contained usable context. `snapshots` counts Discord-provided contexts and `fetched` exact-ID REST lookups. No message text in diagnostics. |
 | `from_bot` | The author is another bot (allowed by `who.bots: when-addressed`) |
 | `bot_turns` | Bot messages in a row in the channel (last 12), up to the trigger, since a human spoke (0 for humans) |
 | `participants` | `[{name, display?, id, bot, you?}]`; address them as `<@id>` |

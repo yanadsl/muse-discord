@@ -6,6 +6,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import time
 import unittest
 
@@ -153,6 +154,39 @@ reply_nonces='{}'
              json.dumps([db]), str(now)], check=True,
             capture_output=True, text=True)
         return json.loads(result.stdout)["items"][0]
+
+    def test_reply_snapshot_reaches_real_wake_from_monitor_queue(self):
+        sys.path.insert(0, str(SOURCE.parent / "tests" / "_lib"))
+        from monitor_harness import load_monitor, msg, HTTPErr
+        m = load_monitor()
+        state = m.load_state()
+        state["guild_joined"] = {"222": 0}
+        parent = msg("101", "333", "A's actual original text", gid="222")
+        trigger = msg("101", "111", "<@999> what did they say?",
+                      mention=True, gid="222")
+        trigger.update(type=19, referenced_message=parent, message_reference={
+            "type": 0, "message_id": parent["id"],
+            "channel_id": "101", "guild_id": "222"})
+        # The crucial regression: Discord already delivered the parent, but
+        # a separate REST lookup of the message would fail.
+        m.api.errors["/channels/101/messages/"] = HTTPErr(403)
+        m.stage_trigger(state, m.strict_guild_payload(trigger),
+                        "Test #general", "222", "mention")
+        state["pending"] = json.loads(json.dumps(state["pending"]))
+        queue = []
+        self.assertTrue(m.flush_pending(state, queue, force=True))
+        self.assertEqual(len(queue), 1)
+        self.assertFalse(m.api.calls)
+        self.assertEqual(queue[0]["reply_to"]["content"], parent["content"])
+        self.assertEqual(queue[0]["history"][-1]["text"], parent["content"])
+        wake = self.payload(queue[0], {"222:333": {"facts": ["A likes tea"]}})
+        self.assertEqual(wake["reply_to"]["content"], parent["content"])
+        self.assertEqual(wake["history"][-1]["author_id"], "333")
+        self.assertEqual(wake["history"][-1]["text"], parent["content"])
+        self.assertEqual(wake["reply_context_status"]["state"], "available")
+        self.assertEqual(wake["reply_context_status"]["snapshots"], 1)
+        self.assertEqual(wake["related_member_memory"][0]["member_memory"],
+                         ["A likes tea"])
 
     def test_cross_member_context_preserves_old_store_and_scope(self):
         item = {"message_id": "100", "kind": "mention", "privacy_mention_only": True,

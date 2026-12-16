@@ -33,6 +33,25 @@ the worker chose not to respond; "settings:" or "quarantined" means
 an existing permission/safety gate declined the message. Check
 /settings → Why no reply? for the same information.
 
+## Bot answers a tagged Reply but cannot see the original message
+
+Use Discord's native Reply action on the original message, and explicitly
+@mention the bot in the new message. Check the monitor log for
+`Reply context for <message_id>:`. `available, count=1, snapshots=1` means
+the original message arrived inside Discord's event and was carried into
+the reply queue without a second REST request. `fetched=1` indicates an
+exact-ID REST lookup succeeded. For longer Reply chains `count` may be
+higher and `partial` means some context was recovered.
+
+If the status is `unavailable`, `http_403` usually indicates missing channel
+access or Read Message History permission; `http_404` / `deleted` indicates
+an inaccessible or deleted referenced message; `empty_content` means the
+message had neither readable text nor supported media/embeds. Check the
+Discord application's Message Content Intent as well as channel permissions.
+`fetch_failed` indicates a REST exception. Verify the updated monitor and
+worker hook are both running (re-render `worker-prompt.md` and replace any
+copied hook scripts after updating). No ordinary channel history is polled.
+
 For a direct test run `python3 bin/doctor.py --wait-mention 60` and send
 a fresh @mention. Do not share bot tokens, nonces, raw message content
 or private logs. The diagnostic result and message ID are sufficient

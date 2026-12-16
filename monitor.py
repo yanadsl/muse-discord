@@ -4259,64 +4259,157 @@ def strict_guild_mention(msg, bot_id=None):
                         for m in msg.get("mentions") or []))
 
 
-def strict_guild_payload(msg):
-    """Do not persist embedded third-party messages or forwarded snapshots."""
+def reply_parent_id(msg, channel, guild):
+    """A Discord-native, same-channel Reply reference (never a forward)."""
+    ref = msg.get("message_reference")
+    if not isinstance(ref, dict) or msg.get("type") != 19:
+        return None
+    mid = str(ref.get("message_id") or "")
+    if (not mid.isdigit() or ref.get("type", 0) != 0
+            or str(ref.get("channel_id") or channel) != channel
+            or (ref.get("guild_id") and str(ref["guild_id"]) != guild)):
+        return None
+    return mid
+
+
+def reply_parent_matches(parent, mid, channel, guild):
+    return (isinstance(parent, dict)
+            and str(parent.get("id")) == mid
+            and str(parent.get("channel_id")) == channel
+            and (not parent.get("guild_id")
+                 or str(parent["guild_id"]) == guild))
+
+
+def reply_visual_attachments(parent):
+    """Only the image/video types already supported by the media collector."""
+    visual = []
+    for att in parent.get("attachments") or []:
+        if not isinstance(att, dict):
+            continue
+        ctype = (att.get("content_type") or "").lower()
+        base = str(att.get("url") or "").lower().split("?")[0]
+        if (ctype.startswith(("image/", "video/"))
+                or base.endswith(IMAGE_EXTS + VIDEO_EXTS)):
+            visual.append(att)
+    return visual
+
+
+def retain_reply_snapshot(source, dest, channel, guild, seen, remaining):
+    """Retain only validated explicit Reply data, not arbitrary nested payloads.
+
+    The gateway's referenced_message is part of the invocation. Dropping it
+    would make even the immediate Reply depend on another network request.
+    """
+    if remaining <= 0 or not isinstance(source, dict):
+        return
+    mid = reply_parent_id(source, channel, guild)
+    if not mid or mid in seen or "referenced_message" not in source:
+        return
+    parent = source["referenced_message"]
+    if parent is None:
+        dest["referenced_message"] = None  # Discord explicitly marked it deleted
+        return
+    if not reply_parent_matches(parent, mid, channel, guild):
+        return
+    author = _who(parent)
+    snapshot = {k: parent[k] for k in (
+        "id", "channel_id", "guild_id", "type", "timestamp", "message_reference",
+    ) if k in parent}
+    snapshot["author"] = {k: author[k] for k in ("id", "username", "bot")
+                          if k in author}
+    snapshot["content"] = (parent.get("content") or "")[:2000]
+    if parent.get("embeds"):
+        snapshot["embeds"] = parent["embeds"]
+    visual = reply_visual_attachments(parent)
+    if visual:
+        snapshot["attachments"] = visual
+    seen.add(mid)
+    retain_reply_snapshot(parent, snapshot, channel, guild, seen, remaining - 1)
+    dest["referenced_message"] = snapshot
+
+
+def strict_guild_payload(msg, bot_id=None):
+    """Discard forwards; retain Reply snapshots only for explicit @mentions."""
     clean = dict(msg)
     clean.pop("referenced_message", None)
     clean.pop("message_snapshots", None)
+    channel = str(msg.get("channel_id") or "")
+    guild = str(msg.get("guild_id") or "")
+    if strict_guild_mention(msg, bot_id) and channel.isdigit() and guild.isdigit():
+        retain_reply_snapshot(msg, clean, channel, guild,
+                              {str(msg.get("id") or "")}, 30)
     return clean
 
 
-def strict_reply_chain(msg, preview_messages=None):
-    """Only same-channel explicit Reply ancestors, oldest first, max 30."""
+def strict_reply_chain(msg, preview_messages=None, status=None):
+    """Only same-channel explicit Reply ancestors, oldest first, max 30.
+
+    Prefer a validated Discord-provided snapshot containing usable context.
+    Fetch exactly one referenced message by ID if that snapshot is absent or
+    empty. Never poll ambient history. Report lookup failures without logging
+    any message text or credentials.
+    """
     if not strict_guild_mention(msg):
         return []
     channel = str(msg.get("channel_id") or "")
     guild = str(msg.get("guild_id") or "")
-    if not channel.isdigit():
+    if msg.get("type") != 19:
+        return []
+    if not channel.isdigit() or not guild.isdigit():
+        if status is not None:
+            status.update({"state": "unavailable", "count": 0,
+                           "reason": "invalid_scope", "snapshots": 0, "fetched": 0})
         return []
     seen = {str(msg.get("id") or "")}
     result = []
     current = msg
+    snapshots = fetched = empty = 0
+    reason = None
     for _ in range(30):
-        ref = current.get("message_reference") or {}
-        mid = str(ref.get("message_id") or "")
-        if (not mid.isdigit() or mid in seen
-                or ref.get("type", 0) != 0
-                or current.get("type") != 19
-                or str(ref.get("channel_id") or channel) != channel
-                or (ref.get("guild_id") and
-                    str(ref["guild_id"]) != guild)):
+        if current.get("type") != 19:
+            break
+        mid = reply_parent_id(current, channel, guild)
+        if not mid:
+            reason = "invalid_reference"
+            break
+        if mid in seen:
+            reason = "cycle"
             break
         seen.add(mid)
-        try:
-            parent = api_get(f"/channels/{channel}/messages/{mid}")
-        except Exception:
+        if "referenced_message" in current and current["referenced_message"] is None:
+            reason = "deleted"
             break
-        if (not isinstance(parent, dict)
-                or str(parent.get("id")) != mid
-                or str(parent.get("channel_id")) != channel
-                or (parent.get("guild_id") and
-                    str(parent["guild_id"]) != guild)):
-            break
+        embedded = current.get("referenced_message")
+        if not reply_parent_matches(embedded, mid, channel, guild):
+            embedded = None
+        parent = embedded
+        if embedded and (embedded.get("content") or embedded.get("embeds")
+                         or reply_visual_attachments(embedded)):
+            snapshots += 1
+        else:
+            try:
+                parent = api_get(f"/channels/{channel}/messages/{mid}")
+            except Exception as e:
+                code = getattr(e, "code", None)
+                reason = f"http_{code}" if isinstance(code, int) else "fetch_failed"
+                break
+            if not reply_parent_matches(parent, mid, channel, guild):
+                reason = "invalid_response"
+                break
+            fetched += 1
         author = _who(parent)
+        visual = reply_visual_attachments(parent)
+        if not (parent.get("content") or parent.get("embeds") or visual):
+            # Empty ordinary messages may also mean Discord withheld their
+            # contents. Keep the identity and follow any explicit ancestor,
+            # but do not claim their text was retrieved.
+            empty += 1
         result.append({"id": mid, "author": author.get("username", "?"),
                        "author_id": author.get("id"),
                        "bot": is_bot_author(author),
                        "text": (parent.get("content") or "")[:2000],
                        "ts": parent.get("timestamp")})
         if preview_messages is not None:
-            # Only validated Reply ancestors. Retain visual attachments
-            # and embeds, never forwarded snapshots or arbitrary history.
-            visual = []
-            for att in parent.get("attachments") or []:
-                if not isinstance(att, dict):
-                    continue
-                ctype = (att.get("content_type") or "").lower()
-                base = str(att.get("url") or "").lower().split("?")[0]
-                if (ctype.startswith(("image/", "video/"))
-                        or base.endswith(IMAGE_EXTS + VIDEO_EXTS)):
-                    visual.append(att)
             if parent.get("embeds") or visual:
                 preview = {"id": mid}
                 if parent.get("embeds"):
@@ -4325,6 +4418,16 @@ def strict_reply_chain(msg, preview_messages=None):
                     preview["attachments"] = visual
                 preview_messages.append(preview)
         current = parent
+    else:
+        if current.get("type") == 19:
+            reason = "limit"
+    if empty and not reason:
+        reason = "empty_content"
+    if status is not None:
+        status.update({"state": ("partial" if len(result) > empty else "unavailable")
+                       if reason else "available",
+                       "count": len(result), "reason": reason,
+                       "snapshots": snapshots, "fetched": fetched})
     return list(reversed(result))
 
 
@@ -6210,7 +6313,13 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
 
     # 3b. Whose message the trigger replies to, if anyone's.
     preview_messages = []
-    chain = [] if dm else strict_reply_chain(msg, preview_messages)
+    reply_status = {}
+    chain = [] if dm else strict_reply_chain(msg, preview_messages, reply_status)
+    if reply_status:
+        print(f"Reply context for {msg['id']}: {reply_status['state']}, "
+              f"count={reply_status['count']}, snapshots={reply_status['snapshots']}, "
+              f"fetched={reply_status['fetched']}, reason={reply_status['reason']}.",
+              flush=True)
     # Preview text travels as untrusted documents, not the author's words.
     remaining = MAX_EMBED_TEXT_CHARS
     for preview_msg in [msg] + fragments + preview_messages:
@@ -6343,6 +6452,7 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
     if not dm:
         item["history"] = chain
         item["reply_to"] = reply_ctx
+        item["reply_context_status"] = reply_status or None
         item["follow_up"] = False
         item["privacy_mention_only"] = True
         gid = guild_id or msg.get("guild_id")
@@ -8461,7 +8571,7 @@ async def _gateway_run(token, inbox, status):
                                 bid = (status.get("user") or {}).get("id")
                                 if not strict_guild_mention(m, bid):
                                     continue
-                                m = strict_guild_payload(m)
+                                m = strict_guild_payload(m, bid)
                             inbox.put(m)
                             if m.get("guild_id"):
                                 print(f"Gateway received @mention {m['id']} "

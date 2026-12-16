@@ -7,6 +7,8 @@ import unittest
 SOURCE = pathlib.Path(__file__).resolve().parents[2] / "monitor.py"
 TREE = ast.parse(SOURCE.read_text())
 NAMES = {"strict_guild_mention", "strict_guild_payload", "strict_reply_chain",
+         "reply_parent_id", "reply_parent_matches", "reply_visual_attachments",
+         "retain_reply_snapshot",
          "check_channel", "embed_preview_document", "embed_media_url"}
 CODE = compile(ast.Module(body=[n for n in TREE.body
     if isinstance(n, ast.FunctionDef) and n.name in NAMES],
@@ -67,6 +69,104 @@ class Privacy(unittest.TestCase):
         self.assertNotIn("referenced_message",
                          self.ns["strict_guild_payload"](root))
         self.assertEqual(len(self.ns["strict_reply_chain"](root)), 30)
+
+    def test_gateway_snapshot_survives_ingress_and_staging(self):
+        root = self.msg(4, 3, True)
+        root["author"] = {"id": "5", "username": "Yan"}
+        parent = self.msg(3)
+        parent["content"] = "A's actual text"
+        parent["message_snapshots"] = [{"content": "never retain forward"}]
+        parent["author"]["email"] = "not part of reply context"
+        root["referenced_message"] = parent
+        # Gateway can receive the mention before the main loop adopts BOT_ID.
+        self.ns["BOT_ID"] = None
+        clean = self.ns["strict_guild_payload"](root, "9")
+        self.ns["BOT_ID"] = "9"
+        # Staging may serialize the pending item, and enqueue sanitizes again.
+        for _ in range(2):
+            clean = self.ns["strict_guild_payload"](json.loads(json.dumps(clean)))
+        self.assertNotIn("message_snapshots", clean["referenced_message"])
+        self.assertNotIn("email", clean["referenced_message"]["author"])
+        status = {}
+        got = self.ns["strict_reply_chain"](clean, status=status)
+        self.assertEqual(got[0]["text"], "A's actual text")
+        self.assertEqual(got[0]["author_id"], "3")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(status, {"state": "available", "count": 1,
+                                  "reason": None, "snapshots": 1, "fetched": 0})
+
+    def test_mixed_snapshot_and_rest_chain(self):
+        root = self.msg(4, 3, True)
+        root["referenced_message"] = self.msg(3, 2)
+        self.messages = {"2": self.msg(2)}
+        status = {}
+        got = self.ns["strict_reply_chain"](
+            self.ns["strict_guild_payload"](root), status=status)
+        self.assertEqual([m["id"] for m in got], ["2", "3"])
+        self.assertEqual(self.calls, ["/channels/1/messages/2"])
+        self.assertEqual((status["snapshots"], status["fetched"]), (1, 1))
+
+    def test_missing_deeper_ancestor_does_not_lose_immediate_parent(self):
+        root = self.msg(4, 3, True)
+        root["referenced_message"] = self.msg(3, 2)
+        status = {}
+        got = self.ns["strict_reply_chain"](
+            self.ns["strict_guild_payload"](root), status=status)
+        self.assertEqual([m["id"] for m in got], ["3"])
+        self.assertEqual(status["state"], "partial")
+        self.assertEqual(status["reason"], "fetch_failed")
+
+    def test_snapshot_privacy_guards_and_deleted_parent(self):
+        sanitize = self.ns["strict_guild_payload"]
+        chain = self.ns["strict_reply_chain"]
+        root = self.msg(4, 3, True)
+        root["referenced_message"] = self.msg(3)
+        untagged = dict(root, mentions=[])
+        self.assertNotIn("referenced_message", sanitize(untagged))
+        forward = dict(root, message_reference={"type": 1, "message_id": "3",
+                                               "channel_id": "1"})
+        self.assertNotIn("referenced_message", sanitize(forward))
+        self.assertEqual(chain(forward), [])
+        root["message_reference"]["channel_id"] = "99"
+        self.assertNotIn("referenced_message", sanitize(root))
+        self.assertEqual(chain(root), [])
+        root["message_reference"]["channel_id"] = "1"
+        root["referenced_message"] = dict(self.msg(3), guild_id="99")
+        self.assertNotIn("referenced_message", sanitize(root))
+        root["referenced_message"] = None
+        status = {}
+        self.assertEqual(chain(sanitize(root), status=status), [])
+        self.assertEqual(status["reason"], "deleted")
+        self.assertEqual(self.calls, [])
+
+    def test_empty_snapshot_fetches_and_reports_missing_content(self):
+        root = self.msg(4, 3, True)
+        root["referenced_message"] = dict(self.msg(3), content="")
+        self.messages = {"3": self.msg(3)}
+        status = {}
+        got = self.ns["strict_reply_chain"](
+            self.ns["strict_guild_payload"](root), status=status)
+        self.assertEqual(got[0]["text"], "3")
+        self.assertEqual(status["fetched"], 1)
+        self.messages["3"]["content"] = ""
+        status = {}
+        got = self.ns["strict_reply_chain"](root, status=status)
+        self.assertEqual(got[0]["author"], "A")
+        self.assertEqual(status["state"], "unavailable")
+        self.assertEqual(status["reason"], "empty_content")
+
+    def test_http_failure_is_reported_without_raw_error(self):
+        class Denied(Exception):
+            code = 403
+        def denied(path):
+            raise Denied("private diagnostic")
+        self.ns["api_get"] = denied
+        status = {}
+        self.assertEqual(self.ns["strict_reply_chain"](
+            self.msg(4, 3, True), status=status), [])
+        self.assertEqual(status["state"], "unavailable")
+        self.assertEqual(status["reason"], "http_403")
+        self.assertNotIn("private diagnostic", json.dumps(status))
 
     def test_reference_preview_only_on_tag(self):
         parent = self.msg(3)

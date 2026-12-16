@@ -7,8 +7,12 @@ at gateway ingress; no background guild message polling, sweeps or ambient
 history. Existing Discord embeds on the tagged message and its reply ancestors
 are included as untrusted metadata (title, description, fields, source URL)
 and supported media, including image/video attachments on explicit Reply
-ancestors, through the existing safe media downloader. Ancestors
-are fetched at invocation time; no MESSAGE_UPDATE listener is used.
+ancestors, through the existing safe media downloader. For an explicitly
+tagged Reply, the validated same-channel `referenced_message` Discord
+already provides is retained through staging and used first. Missing or
+empty snapshots are looked up by exact message ID at invocation time;
+the worker and monitor log receive an explicit lookup status. No ambient
+history collection or MESSAGE_UPDATE listener is used.
 Private messages retain upstream behavior.
 
 Human non-owner members can build separate memory from directly tagged

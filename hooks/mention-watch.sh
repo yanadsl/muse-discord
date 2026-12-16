@@ -456,7 +456,7 @@ payload=$(printf '%s' "$due" | jq -c "${persona_args[@]}" "${memory_args[@]}" --
     {count: length, persona: $persona, items: [.[] | {message_id, channel_id,
          channel_name, kind, author, author_id,
          content, media, documents, unviewable, history, may_generate,
-         owner_command, reply_to, burst, burst_fragments, from_bot, bot_turns,
+         owner_command, reply_to, reply_context_status, burst, burst_fragments, from_bot, bot_turns,
          participants, follow_up, settings, watches, reminder, proactive}
         + (if (.member_memory_scope? | type == "string") then
             (.member_memory_scope as $key | ($mm[0][$key] // {}) as $m |
