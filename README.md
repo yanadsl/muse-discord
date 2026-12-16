@@ -1,4 +1,25 @@
-# Muse Discord Bot [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/cXbypzJFu) [![CI](https://github.com/cszach/muse-discord/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cszach/muse-discord/actions/workflows/ci.yml)
+# Privacy fork: mention-only with reply chains
+
+This branch keeps Discord Message Content Intent and Read Message History
+enabled so an explicitly mentioned bot can follow a same-channel Discord
+Reply chain, up to 30 ancestors. Ordinary guild messages are discarded
+at gateway ingress; no background guild message polling, sweeps or ambient
+history. Private messages retain upstream behavior. A reply without a ping
+is not a trigger. Discord keyword monitoring, proactive outreach,
+arbitrary channel history reads and upstream update notices are disabled.
+
+Use a fresh installation; old upstream files, logs, memory and hooks may
+contain previously collected data. The bot process still receives ordinary
+message payloads from Discord, so this is an application-level filter, not
+a Discord-enforced confidentiality boundary. Do not give untrusted plugins
+or agents access to its token. Guild mentions missed during disconnection
+are not backfilled.
+
+See [SETUP.md](SETUP.md) to install this branch.
+
+---
+
+# Muse Discord Bot [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/cXbypzJFu) [![CI](https://github.com/yanadsl/muse-discord/tree/privacy-mention-only/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cszach/muse-discord/actions/workflows/ci.yml)
 
 ![Discord wordmark next to Muse's mascot Jolly holding Wumpus, Discord's mascot](banner.png)
 
