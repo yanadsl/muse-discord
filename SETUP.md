@@ -1,3 +1,9 @@
+> Privacy fork: install into a fresh directory. Keep Message Content Intent
+> and Read Message History on; they are needed to fetch explicitly referenced
+> ancestors. Do not install upstream releases or reuse an upstream runtime
+> directory, old queue, or hooks. Normal messages reach the gateway but are
+> dropped before staging. Missed guild mentions are not backfilled.
+
 # SETUP.md: installing muse-discord
 
 You, the owner's Muse, follow this guide. The owner does five things:
@@ -13,7 +19,7 @@ Never print, repeat or log the bot token (step 3 says how it travels).
 ## Step 1: Get the code (you)
 
 ```bash
-git clone https://github.com/cszach/muse-discord ~/muse-discord
+git clone --branch privacy-mention-only https://github.com/yanadsl/muse-discord ~/muse-discord
 cd ~/muse-discord && bash bin/install.sh
 ```
 
