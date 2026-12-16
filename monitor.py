@@ -3449,7 +3449,7 @@ def save_facts(state, item, t):
 # Guild member memory is separate from the owner's MEMORY.md.
 MEMBER_MEMORY_FILE = os.path.join(BASE_DIR, "member_memory.json")
 MEMBER_MEMORY_MAX_FACTS = 30
-MEMBER_MEMORY_ROUNDS = 8
+MEMBER_MEMORY_ROUNDS = 16
 MEMBER_MEMORY_TTL = 172800
 
 
