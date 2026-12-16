@@ -1159,7 +1159,10 @@ def load_queue():
         return []
     with open(QUEUE_FILE) as f:
         queue = json.load(f)
-    return queue if isinstance(queue, list) else []
+    return [q for q in queue if isinstance(q, dict) and
+            (q.get("kind") == "dm" or q.get("privacy_mention_only")
+             or q.get("kind") in ("reminder", "watch"))] \
+        if isinstance(queue, list) else []
 
 
 def _queue_apply(add=(), drop=None):
@@ -7163,8 +7166,8 @@ def _watch_schedule(state, item, index):
     gid = None if dm else (meta.get("guild_id")
                            or (CHANNELS.get(cid) or {}).get("guild_id"))
     changes = item["schedule"]["changes"]
-    if any(c.get("op") == "add" and c.get("check") not in
-           (None, "time", "web") for c in changes):
+    if any(c.get("op") == "add" and c.get("kind") == "watch"
+           and c.get("check") != "web" for c in changes):
         return ("reject", "Discord message watches are disabled in this fork")
     fresh = None   # decided on this pass (not read back)
     try:
