@@ -398,6 +398,7 @@ def _flat(text, mark):
 
 def cmd_read(args):
     """read <channel_id> [n] -- recent messages, newest last."""
+    raise SystemExit("Channel history reads are disabled in the privacy fork.")
     cid = snowflake(args[0])
     n = int(args[1]) if len(args) > 1 else 10
     guard_target(cid)
@@ -528,7 +529,6 @@ LOOKUPS = {"resolve-channel", "list-threads"}
 
 COMMANDS = {
     "resolve-channel": (cmd_resolve_channel, 2),
-    "read": (cmd_read, 1),
     "list-threads": (cmd_list_threads, 2),
     "post": (cmd_post, 2),
     "edit": (cmd_edit, 3),
