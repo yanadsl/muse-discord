@@ -4264,9 +4264,25 @@ def strict_reply_chain(msg, preview_messages=None):
                        "bot": is_bot_author(author),
                        "text": (parent.get("content") or "")[:2000],
                        "ts": parent.get("timestamp")})
-        if preview_messages is not None and parent.get("embeds"):
-            # Keep only the embeds of explicitly validated ancestors.
-            preview_messages.append({"id": mid, "embeds": parent["embeds"]})
+        if preview_messages is not None:
+            # Only validated Reply ancestors. Retain visual attachments
+            # and embeds, never forwarded snapshots or arbitrary history.
+            visual = []
+            for att in parent.get("attachments") or []:
+                if not isinstance(att, dict):
+                    continue
+                ctype = (att.get("content_type") or "").lower()
+                base = str(att.get("url") or "").lower().split("?")[0]
+                if (ctype.startswith(("image/", "video/"))
+                        or base.endswith(IMAGE_EXTS + VIDEO_EXTS)):
+                    visual.append(att)
+            if parent.get("embeds") or visual:
+                preview = {"id": mid}
+                if parent.get("embeds"):
+                    preview["embeds"] = parent["embeds"]
+                if visual:
+                    preview["attachments"] = visual
+                preview_messages.append(preview)
         current = parent
     return list(reversed(result))
 
@@ -5607,6 +5623,8 @@ def collect_media(msg, media_limit=MAX_MEDIA_PER_MESSAGE):
                 os.rename(dest, final)
                 media.append({"path": final, "content_type": ctype, "source": label})
                 break
+        else:
+            unviewable.append(label + " (image: download failed or unsupported)")
     return media, documents, unviewable
 
 
@@ -6116,8 +6134,8 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
             remaining -= len(doc["text"])
         if remaining <= 0:
             break
-    # Ancestor embeds only: no unrelated history, no ancestor attachments.
-    # The same SSRF/size checks as ordinary embed downloads apply.
+    # Only explicit ancestor visual attachments and embeds, no other
+    # history or ancestor documents. Existing download guards apply.
     ref_media_left = MAX_REFERENCE_EMBED_MEDIA
     for preview_msg in preview_messages[:MAX_REFERENCE_MEDIA_MESSAGES]:
         if ref_media_left <= 0:
@@ -6125,8 +6143,9 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
         md, _, uv = collect_media(preview_msg, media_limit=ref_media_left)
         for image in md:
             image["source_message_id"] = str(preview_msg["id"])
-            image["source"] = ("reply " + str(preview_msg["id"]) + ": "
-                               + image.get("source", "embed"))
+            # Keep source prefixes such as video-frame: recognizable.
+            image["source"] = (image.get("source", "embed") + " (reply "
+                               + str(preview_msg["id"]) + ")")
         media += md
         unviewable += uv
         ref_media_left -= len(md)

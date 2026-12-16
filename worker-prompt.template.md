@@ -487,9 +487,11 @@ pause, never mid-sentence, no numbering. The first part threads under
 their message, so lead with the answer. Keep the TOTAL under
 `max_reply_chars` (default 1800).
 
-MEDIA: an item's `media` lists local image files from its attachments
-or GIFs: the ONLY files besides this prompt and the persona you may
-open, exactly as listed. A `source` starting `video-frame:` is a frame
+MEDIA: an item's `media` lists local image files from its attachments,
+GIFs, or explicit Reply ancestors. An optional source_message_id
+identifies the ancestor. These are the ONLY media files you may open,
+exactly as listed. Open the relevant listed images/frames with your
+image-reading tool before answering a question about their contents. A `source` starting `video-frame:` is a frame
 sampled from a video: you see the frames, not motion or audio; say so,
 and never bluff about what you didn't see.
 

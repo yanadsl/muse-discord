@@ -25,6 +25,8 @@ class Privacy(unittest.TestCase):
                    "is_bot_author": lambda a: bool(a.get("bot")),
                    "api_get": get, "json": json,
                    "MAX_EMBED_TEXT_CHARS": 16000,
+                   "IMAGE_EXTS": (".png", ".jpg", ".jpeg", ".gif", ".webp"),
+                   "VIDEO_EXTS": (".mp4", ".mov", ".webm"),
                    "embed_host_allowed": lambda u: u.startswith("https://media.discordapp.net/")}
         exec(CODE, self.ns)
 
@@ -80,6 +82,23 @@ class Privacy(unittest.TestCase):
         self.assertEqual(doc["source_message_id"], "3")
         self.assertIn("Preview", doc["text"])
         self.assertIn("Example", doc["text"])
+
+    def test_reference_visual_attachments_only(self):
+        parent = self.msg(3)
+        image = {"url": "https://cdn.discordapp.com/a.png",
+                 "content_type": "image/png"}
+        video = {"url": "https://cdn.discordapp.com/a.mp4",
+                 "content_type": "video/mp4"}
+        parent["attachments"] = [image, video,
+                                 {"url": "https://cdn.discordapp.com/a.pdf",
+                                  "content_type": "application/pdf"}]
+        self.messages = {"3": parent}
+        previews = []
+        self.ns["strict_reply_chain"](self.msg(4, 3), previews)
+        self.assertEqual(previews, [])
+        self.assertEqual(self.calls, [])
+        self.ns["strict_reply_chain"](self.msg(4, 3, True), previews)
+        self.assertEqual(previews, [{"id": "3", "attachments": [image, video]}])
 
     def test_preview_text_budget(self):
         msg = self.msg(4, mention=True)
