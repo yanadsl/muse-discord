@@ -1,12 +1,13 @@
 """Focused privacy tests; no Discord credentials or monitor startup needed."""
 import ast
+import json
 import pathlib
 import unittest
 
 SOURCE = pathlib.Path(__file__).resolve().parents[2] / "monitor.py"
 TREE = ast.parse(SOURCE.read_text())
 NAMES = {"strict_guild_mention", "strict_guild_payload", "strict_reply_chain",
-         "check_channel"}
+         "check_channel", "embed_preview_document", "embed_media_url"}
 CODE = compile(ast.Module(body=[n for n in TREE.body
     if isinstance(n, ast.FunctionDef) and n.name in NAMES],
     type_ignores=[]), str(SOURCE), "exec")
@@ -22,7 +23,9 @@ class Privacy(unittest.TestCase):
         self.ns = {"BOT_ID": "9", "CONVERSATION_TYPES": (0, 19),
                    "_who": lambda m: m.get("author") or {},
                    "is_bot_author": lambda a: bool(a.get("bot")),
-                   "api_get": get}
+                   "api_get": get, "json": json,
+                   "MAX_EMBED_TEXT_CHARS": 16000,
+                   "embed_host_allowed": lambda u: u.startswith("https://media.discordapp.net/")}
         exec(CODE, self.ns)
 
     def msg(self, mid, parent=None, mention=False):
@@ -62,6 +65,36 @@ class Privacy(unittest.TestCase):
         self.assertNotIn("referenced_message",
                          self.ns["strict_guild_payload"](root))
         self.assertEqual(len(self.ns["strict_reply_chain"](root)), 30)
+
+    def test_reference_preview_only_on_tag(self):
+        parent = self.msg(3)
+        parent["embeds"] = [{"title": "Example", "description": "Preview"}]
+        self.messages = {"3": parent}
+        previews = []
+        self.ns["strict_reply_chain"](self.msg(4, 3), previews)
+        self.assertEqual(previews, [])
+        self.assertEqual(self.calls, [])
+        self.ns["strict_reply_chain"](self.msg(4, 3, True), previews)
+        self.assertEqual(previews, [{"id": "3", "embeds": parent["embeds"]}])
+        doc = self.ns["embed_preview_document"](previews[0])
+        self.assertEqual(doc["source_message_id"], "3")
+        self.assertIn("Preview", doc["text"])
+        self.assertIn("Example", doc["text"])
+
+    def test_preview_text_budget(self):
+        msg = self.msg(4, mention=True)
+        msg["embeds"] = [{"title": "example", "description": "x" * 6000,
+                          "fields": [{"name": "a", "value": "b"}]}]
+        doc = self.ns["embed_preview_document"](msg, 100)
+        self.assertLessEqual(len(doc["text"]), 100)
+        self.assertIsNone(self.ns["embed_preview_document"](msg, 0))
+
+    def test_proxy_preferred_and_external_rejected(self):
+        pick = self.ns["embed_media_url"]
+        self.assertEqual(pick({"url": "https://example.org/a.png",
+                               "proxy_url": "https://media.discordapp.net/a"}),
+                         "https://media.discordapp.net/a")
+        self.assertIsNone(pick({"url": "https://example.org/a.png"}))
 
     def test_poll_disabled(self):
         self.assertEqual(self.ns["check_channel"]("1", "test", {}), [])

@@ -4070,7 +4070,7 @@ def strict_guild_payload(msg):
     return clean
 
 
-def strict_reply_chain(msg):
+def strict_reply_chain(msg, preview_messages=None):
     """Only same-channel explicit Reply ancestors, oldest first, max 30."""
     if not strict_guild_mention(msg):
         return []
@@ -4108,6 +4108,9 @@ def strict_reply_chain(msg):
                        "bot": is_bot_author(author),
                        "text": (parent.get("content") or "")[:2000],
                        "ts": parent.get("timestamp")})
+        if preview_messages is not None and parent.get("embeds"):
+            # Keep only the embeds of explicitly validated ancestors.
+            preview_messages.append({"id": mid, "embeds": parent["embeds"]})
         current = parent
     return list(reversed(result))
 
@@ -5261,7 +5264,67 @@ class _FetchRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, hdrs, newurl)
 
 
-def collect_media(msg):
+MAX_EMBED_TEXT_CHARS = 16000
+MAX_REFERENCE_EMBED_MEDIA = 6
+MAX_REFERENCE_MEDIA_MESSAGES = 6
+
+
+def embed_preview_document(msg, remaining=MAX_EMBED_TEXT_CHARS):
+    """Bounded untrusted Discord preview metadata, not fetched page content."""
+    if remaining <= 0:
+        return None
+    previews = []
+    for emb in (msg.get("embeds") or [])[:10]:
+        if not isinstance(emb, dict):
+            continue
+        entry = {}
+        for key in ("type", "title", "description", "url", "timestamp"):
+            value = emb.get(key)
+            if isinstance(value, str) and value:
+                entry[key] = value[:4096]
+        for key in ("author", "provider", "footer"):
+            obj = emb.get(key)
+            if isinstance(obj, dict):
+                entry[key] = {k: v[:1024] for k, v in obj.items()
+                              if k in ("name", "text", "url")
+                              and isinstance(v, str)}
+        fields = []
+        for field in (emb.get("fields") or [])[:25]:
+            if isinstance(field, dict):
+                fields.append({k: v[:1024] for k, v in field.items()
+                               if k in ("name", "value")
+                               and isinstance(v, str)})
+        if fields:
+            entry["fields"] = fields
+        for key in ("image", "thumbnail", "video"):
+            obj = emb.get(key)
+            if isinstance(obj, dict) and isinstance(obj.get("url"), str):
+                entry[key] = {"url": obj["url"][:2048]}
+        if entry:
+            previews.append(entry)
+    if not previews:
+        return None
+    text = json.dumps(previews, ensure_ascii=False, indent=1)
+    return {"name": "Discord embed preview (message " + str(msg["id"]) + ")",
+            "content_type": "text/plain",
+            "text": text[:remaining],
+            "source_message_id": str(msg["id"]),
+            "source": "discord-embed"}
+
+
+def embed_media_url(obj):
+    """Prefer Discord's proxy; never download from arbitrary page hosts."""
+    if not isinstance(obj, dict):
+        return None
+    for key in ("proxy_url", "url"):
+        url = obj.get(key)
+        if (isinstance(url, str) and url.startswith("https://")
+                and embed_host_allowed(url)):
+            return url
+    return None
+
+
+def collect_media(msg, media_limit=MAX_MEDIA_PER_MESSAGE):
     """Download viewable media (images/GIFs) from a message's attachments
     and GIF embeds, and extract text from document attachments (txt, pdf,
     docx, ...). Returns (media, documents, unviewable): media is a list of
@@ -5293,11 +5356,13 @@ def collect_media(msg):
         else:
             unviewable.append(name + " (" + (ctype or "unknown type") + ")")
 
-    for emb in msg.get("embeds", []):
+    for emb in (msg.get("embeds") or [])[:10]:
+        if not isinstance(emb, dict):
+            continue
         etype = str(emb.get("type", "?"))
         for key in ("image", "video", "thumbnail"):
-            u = (emb.get(key) or {}).get("url")
-            if not (u and embed_host_allowed(u)):
+            u = embed_media_url(emb.get(key))
+            if not u:
                 continue
             # GIF-picker embeds (type "gifv") carry the animation as an mp4
             # under the "video" key. Route those through the video path
@@ -5310,7 +5375,7 @@ def collect_media(msg):
                 candidates.append((u, "embed:" + etype))
 
     for url, name in video_candidates:
-        if len(media) >= MAX_MEDIA_PER_MESSAGE:
+        if len(media) >= media_limit:
             break
         vdest = os.path.join(MEDIA_DIR, "%s_%d.vid" % (msg["id"], len(media)))
         try:
@@ -5328,7 +5393,7 @@ def collect_media(msg):
             pass
         if frames:
             for fp in frames:
-                if len(media) >= MAX_MEDIA_PER_MESSAGE:
+                if len(media) >= media_limit:
                     break
                 media.append({"path": fp, "content_type": "image/png",
                               "source": "video-frame:" + name})
@@ -5364,7 +5429,7 @@ def collect_media(msg):
 
     seen = set()
     for url, label in candidates:
-        if len(media) >= MAX_MEDIA_PER_MESSAGE:
+        if len(media) >= media_limit:
             break
         urls_to_try = [url]
         gif_variant = tenor_gif_variant(url)
@@ -5883,7 +5948,31 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
         unviewable += uv
 
     # 3b. Whose message the trigger replies to, if anyone's.
-    chain = [] if dm else strict_reply_chain(msg)
+    preview_messages = []
+    chain = [] if dm else strict_reply_chain(msg, preview_messages)
+    # Preview text travels as untrusted documents, not the author's words.
+    remaining = MAX_EMBED_TEXT_CHARS
+    for preview_msg in [msg] + fragments + preview_messages:
+        doc = embed_preview_document(preview_msg, remaining)
+        if doc:
+            documents.append(doc)
+            remaining -= len(doc["text"])
+        if remaining <= 0:
+            break
+    # Ancestor embeds only: no unrelated history, no ancestor attachments.
+    # The same SSRF/size checks as ordinary embed downloads apply.
+    ref_media_left = MAX_REFERENCE_EMBED_MEDIA
+    for preview_msg in preview_messages[:MAX_REFERENCE_MEDIA_MESSAGES]:
+        if ref_media_left <= 0:
+            break
+        md, _, uv = collect_media(preview_msg, media_limit=ref_media_left)
+        for image in md:
+            image["source_message_id"] = str(preview_msg["id"])
+            image["source"] = ("reply " + str(preview_msg["id"]) + ": "
+                               + image.get("source", "embed"))
+        media += md
+        unviewable += uv
+        ref_media_left -= len(md)
     reply_ctx = get_reply_context(msg) if dm else None
     if chain:
         parent = chain[-1]

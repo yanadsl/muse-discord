@@ -4,7 +4,11 @@ This branch keeps Discord Message Content Intent and Read Message History
 enabled so an explicitly mentioned bot can follow a same-channel Discord
 Reply chain, up to 30 ancestors. Ordinary guild messages are discarded
 at gateway ingress; no background guild message polling, sweeps or ambient
-history. Private messages retain upstream behavior. A reply without a ping
+history. Existing Discord embeds on the tagged message and its reply ancestors
+are included as untrusted metadata (title, description, fields, source URL)
+and supported media through the existing safe media downloader. Ancestors
+are fetched at invocation time; no MESSAGE_UPDATE listener is used.
+Private messages retain upstream behavior. A reply without a ping
 is not a trigger. Discord keyword monitoring, proactive outreach,
 arbitrary channel history reads and upstream update notices are disabled.
 
