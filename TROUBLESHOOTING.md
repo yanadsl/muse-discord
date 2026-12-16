@@ -33,6 +33,22 @@ the worker chose not to respond; "settings:" or "quarantined" means
 an existing permission/safety gate declined the message. Check
 /settings → Why no reply? for the same information.
 
+## Intermittent REST errors or missing replies
+
+`IncompleteRead(0 bytes read)` means a REST response ended before its
+expected body arrived. A successful doctor check does not rule out an
+intermittent disconnect; a failed response also does not prove that a
+message was never posted. The monitor checks matching Gateway receipts
+and retries transient GET or nonce-enforced send failures once with curl
+(if installed). Look for `Discord send confirmed by Gateway` or
+`Discord REST transport error ... trying curl once` in monitor.log.
+If retries expire, the draft and any confirmed fragment IDs are recorded
+in `reply_outbox.rejected.json` for owner review. Check Discord before
+manually resending any part; the file is not an automatic retry queue.
+If the installation never uses DMs, disable their incoming replies and
+polling with `python3 bin/settings.py set who.replies off --place dms
+--by muse.ai` (owner notifications may still use DMs).
+
 ## Bot answers a tagged Reply but cannot see the original message
 
 Use Discord's native Reply action on the original message, and explicitly

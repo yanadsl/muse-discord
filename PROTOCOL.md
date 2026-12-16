@@ -170,7 +170,7 @@ first that fails decides:
    answered twice (settled as `replied`, `duplicate suppressed`), so
    overlapping workers never double-post.
 
-A failing item is set aside unsent in
+An item refused by outbox validation is set aside unsent in
 `reply_outbox.rejected.json` (the last 100, with the reason, nonces
 blanked) and logs `Refused outbox item ...`; its queue item stays open
 for a later wake (after its lease). An item whose processing raises 3
@@ -189,10 +189,18 @@ may be mid-write), then moved to the rejected file whole.
   Discord's 2000 characters after every rewrite.
 - **No duplicates**: every part carries a nonce derived from the reply,
   with Discord's `enforce_nonce`, so a retry after an ambiguous failure
-  returns the existing message. Failed sends retry with growing gaps
-  for 90 seconds (inside Discord's nonce window), then the item is
-  dropped and ledgered `skipped`; meanwhile the monitor keeps a
-  `_retry` field on it. A 403 drops it at once.
+  returns the existing message. The monitor also accepts a matching
+  self-authored Gateway receipt (channel, nonce, message ID only).
+  On a transient REST transport failure, GETs and nonce-enforced message
+  sends can try curl once with the same request. HTTP rejections and
+  certificate verification failures do not trigger that fallback.
+  Failed sends retry with growing gaps for 90 seconds (inside Discord's
+  nonce window), then are ledgered `skipped` with delivery unconfirmed
+  and archived in `reply_outbox.rejected.json` for manual review (draft,
+  error type and any confirmed fragment IDs). The file is mode 600;
+  only the last 100 entries are retained. Never automatically resend
+  these drafts after the nonce window: a message may already have landed.
+  A 403 drops the item at once.
 - **No secrets** (`secret_scan.py`): before any send (replies, fires,
   slot posts, owner DMs and notices, edits, uploads and their file
   names, embeds, interaction responses) every string of the payload,

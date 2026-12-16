@@ -39,10 +39,13 @@ from Discord), both read through muse_settings.py. See
 config.example.yaml for the schema; an old-layout file still works.
 """
 import contextlib
+import email.parser
 import fcntl
 import hashlib
 import hmac
+import http.client
 import importlib.util
+import io
 import ipaddress
 import json
 import os
@@ -946,13 +949,177 @@ def touch_heartbeat():
 READ_TIMEOUT_SECS = 8
 
 
+class RESTTransportError(ConnectionError):
+    """A response could not be received or decoded; delivery is unknown."""
+
+
+def transient_transport_error(exc):
+    # Never fall back on an HTTP rejection, or on TLS certificate errors.
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if isinstance(exc, urllib.error.URLError):
+        return transient_transport_error(exc.reason)
+    return isinstance(exc, (http.client.IncompleteRead,
+                            http.client.RemoteDisconnected,
+                            ConnectionResetError, BrokenPipeError, TimeoutError,
+                            RESTTransportError, json.JSONDecodeError))
+
+
+# Discord echoes a Create Message nonce on MESSAGE_CREATE. Keep ONLY an
+# acknowledgement for our own registered nonce/channel, not a message or
+# ambient channel history. The gateway thread can signal the main thread
+# even while a REST response body is stuck or truncated.
+SEND_RECEIPT_TTL = 180
+SEND_RECEIPT_MAX = 1024
+_SEND_RECEIPTS = {}
+_SEND_RECEIPT_COND = threading.Condition()
+
+
+def track_send_receipt(channel_id, nonce):
+    key = (str(channel_id), str(nonce))
+    now = time.monotonic()
+    with _SEND_RECEIPT_COND:
+        for old, record in list(_SEND_RECEIPTS.items()):
+            if now - record["at"] >= SEND_RECEIPT_TTL:
+                _SEND_RECEIPTS.pop(old, None)
+        if key not in _SEND_RECEIPTS:
+            if len(_SEND_RECEIPTS) >= SEND_RECEIPT_MAX:
+                _SEND_RECEIPTS.pop(next(iter(_SEND_RECEIPTS)))
+            _SEND_RECEIPTS[key] = {"at": now, "id": None}
+    return key
+
+
+def record_send_receipt(key, message_id):
+    if not _is_snowflake(message_id):
+        return False
+    with _SEND_RECEIPT_COND:
+        record = _SEND_RECEIPTS.get(key)
+        if not record or time.monotonic() - record["at"] >= SEND_RECEIPT_TTL:
+            return False
+        record["id"] = str(message_id)
+        _SEND_RECEIPT_COND.notify_all()
+        return True
+
+
+def gateway_send_receipt(msg, bot_id):
+    if not bot_id or _who(msg).get("id") != bot_id or msg.get("nonce") is None:
+        return False
+    key = (str(msg.get("channel_id")), str(msg["nonce"]))
+    return record_send_receipt(key, msg.get("id"))
+
+
+def wait_send_receipt(key, seconds=0):
+    if key is None:
+        return None
+    with _SEND_RECEIPT_COND:
+        def confirmed():
+            record = _SEND_RECEIPTS.get(key)
+            if record and time.monotonic() - record["at"] < SEND_RECEIPT_TTL:
+                return record.get("id")
+            return None
+        mid = _SEND_RECEIPT_COND.wait_for(confirmed, timeout=seconds)
+    return {"id": mid} if mid else None
+
+
+def curl_rest_json(req, timeout):
+    """One alternate HTTPS transfer, not a general HTTP client for workers.
+
+    Use only the fixed Discord REST origin. Authorization stays in curl's
+    stdin config, never its argv or logs. No redirects, no insecure TLS and
+    no .curlrc. Private temporary files hold request bytes/response headers.
+    HTTP errors are reconstructed for the existing 401/403/429 handling.
+    """
+    if not req.full_url.startswith(API + "/"):
+        raise RESTTransportError("non-Discord REST URL rejected")
+    lines = []
+    for name, value in req.header_items():
+        header = f"{name}: {value}"
+        if "\r" in header or "\n" in header:
+            raise RESTTransportError("invalid REST header")
+        escaped = header.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'header = "{escaped}"')
+    config = ("\n".join(lines) + "\n").encode()
+    with tempfile.TemporaryDirectory(prefix="muse-discord-rest-") as tmp:
+        header_path = os.path.join(tmp, "headers")
+        args = ["curl", "-q", "--silent", "--show-error", "--proto", "=https",
+                "--max-time", str(timeout), "--connect-timeout", str(min(timeout, 8)),
+                "--request", req.get_method(), "--config", "-",
+                "--dump-header", header_path, "--write-out", "\n%{http_code}",
+                "--url", req.full_url]
+        if req.data is not None:
+            body_path = os.path.join(tmp, "body")
+            with open(body_path, "wb") as f:
+                os.chmod(body_path, 0o600)
+                f.write(req.data)
+            args += ["--data-binary", "@" + body_path]
+        try:
+            res = subprocess.run(args, input=config, capture_output=True,
+                                 timeout=timeout + 2, check=False)
+        except subprocess.TimeoutExpired:
+            raise RESTTransportError("curl REST timed out") from None
+        body, sep, raw_code = res.stdout.rpartition(b"\n")
+        code = int(raw_code) if sep and raw_code.isdigit() else 0
+        if code >= 400:
+            try:
+                with open(header_path, "rb") as f:
+                    blocks = re.split(rb"\r?\n\r?\n", f.read())
+                block = next(b for b in reversed(blocks) if b.startswith(b"HTTP/"))
+                hdrs = email.parser.BytesHeaderParser().parsebytes(
+                    block.split(b"\n", 1)[1])
+            except (OSError, StopIteration, IndexError):
+                hdrs = {}
+            raise urllib.error.HTTPError(req.full_url, code, f"Discord HTTP {code}",
+                                         hdrs, io.BytesIO(body))
+        if res.returncode or not 200 <= code < 300:
+            raise RESTTransportError(f"curl REST transport failed (exit {res.returncode}, HTTP {code})")
+        return json.loads(body)
+
+
+def rest_json(req, timeout, *, safe_retry=False, receipt_key=None):
+    """Use urllib first and try curl only for safe requests after transport
+    failures. For a nonce-protected Create Message, a matching Gateway
+    receipt can settle delivery even when the HTTP response was lost.
+    """
+    confirmed = wait_send_receipt(receipt_key)
+    if confirmed:
+        return confirmed
+    def require_message_id(result):
+        if receipt_key and (not isinstance(result, dict)
+                            or not _is_snowflake(result.get("id"))):
+            raise RESTTransportError("Create Message response missing message ID")
+        return result
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            result = require_message_id(json.load(r))
+    except Exception as exc:
+        if not safe_retry or not transient_transport_error(exc):
+            raise
+        confirmed = wait_send_receipt(receipt_key, 0.5)
+        if confirmed:
+            print("Discord send confirmed by Gateway after REST transport error.", flush=True)
+            return confirmed
+        print(f"Discord REST transport error ({type(exc).__name__}); trying curl once.",
+              flush=True)
+        try:
+            result = require_message_id(curl_rest_json(req, min(timeout, 20)))
+        except FileNotFoundError:
+            raise exc from None  # curl is optional
+        except Exception as fallback:
+            if transient_transport_error(fallback):
+                confirmed = wait_send_receipt(receipt_key, 0.5)
+                if confirmed:
+                    print("Discord send confirmed by Gateway after curl transport error.",
+                          flush=True)
+                    return confirmed
+            raise
+    if receipt_key and isinstance(result, dict):
+        record_send_receipt(receipt_key, result.get("id"))
+    return result
+
+
 def api_get(path):
     req = urllib.request.Request(API + path, headers=headers())
-
-    def _do():
-        with urllib.request.urlopen(req, timeout=READ_TIMEOUT_SECS) as r:
-            return json.load(r)
-    return _api_call(_do)
+    return _api_call(lambda: rest_json(req, READ_TIMEOUT_SECS, safe_retry=True))
 
 
 # ---------------------------------------------------------------------------
@@ -1058,10 +1225,15 @@ def _api_send(method, path, data):
     req = urllib.request.Request(API + path, data=body, headers=headers(),
                                  method=method)
 
-    def _do():
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return json.load(r)
-    return _api_call(_do)
+    match = re.fullmatch(r"/channels/([1-9][0-9]{0,19})/messages", path)
+    receipt = None
+    if method == "POST" and match and isinstance(data, dict) \
+            and data.get("enforce_nonce") is True \
+            and data.get("nonce") is not None:
+        receipt = track_send_receipt(match.group(1), data["nonce"])
+    return _api_call(lambda: rest_json(req, 20,
+                                       safe_retry=receipt is not None,
+                                       receipt_key=receipt))
 
 
 def api_post(path, data):
@@ -4009,7 +4181,7 @@ def nl_outbox_item(state, item):
     ("rejected", reason): refused without settling its queue item (a
     forged or misdirected action), set aside for review."""
     retry = item.get("_retry") or {}
-    if retry.get("next", 0) > time.time():
+    if not retry_expired(retry) and retry.get("next", 0) > time.time():
         return "retry"
     _nl_note_people(state)
     try:
@@ -4042,18 +4214,31 @@ def nl_outbox_item(state, item):
         rec["sent"] = True
         return "settled"
     cid, rt = rec["channel_id"], rec.get("reply_to")
+    if retry_expired(retry):
+        draft = unconfirmed_draft(item)
+        draft["_delivery"]["settings_reply"] = rec["text"]
+        reason = "delivery unconfirmed after retry window (expired before send)"
+        _reject_outbox([(draft, reason)])
+        _settle(state, item, "skipped", reason)
+        return "settled"
     try:
         msg = send_reply(cid, rec["text"], rt,
                          nonce=send_nonce(cid, rt, [rec["text"]], 0),
                          components=rec.get("components"))
     except Exception as e:
-        if isinstance(e, SecretBlocked) or getattr(e, "code", None) == 403 \
-                or not _retry_later(item, retry, e):
-            print(f"Giving up on the settings reply for item "
-                  f"{item.get('item')}: {e}", flush=True)
+        if isinstance(e, SecretBlocked) or getattr(e, "code", None) == 403:
             _settle(state, item, "skipped", f"send failed: {e}"[:200])
             return "settled"
-        return "retry"
+        if _retry_later(item, retry, e):
+            return "retry"
+        print(f"Giving up on the settings reply for item "
+              f"{item.get('item')}: {e}", flush=True)
+        reason = f"delivery unconfirmed after retry window ({type(e).__name__})"
+        draft = unconfirmed_draft(item, e)
+        draft["_delivery"]["settings_reply"] = rec["text"]
+        _reject_outbox([(draft, reason)])
+        _settle(state, item, "skipped", reason)
+        return "settled"
     NL.sent(state, item["item"], (msg or {}).get("id"))
     _settle(state, item, rec["status"], rec["reason"], replied=True)
     return "settled"
@@ -5073,8 +5258,10 @@ def send_reply_with_files(channel_id, text, files, reply_to=None,
         headers={"Authorization": f"Bot {TOKEN}",
                  "Content-Type": f"multipart/form-data; boundary={boundary}",
                  "User-Agent": headers()["User-Agent"]})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.load(r)
+    receipt = track_send_receipt(channel_id, nonce) if nonce else None
+    return _api_call(lambda: rest_json(req, 60,
+                                       safe_retry=receipt is not None,
+                                       receipt_key=receipt))
 
 
 def fit_for_discord(path):
@@ -6682,13 +6869,31 @@ def _scrub_nonces(value):
     return value
 
 
+def unconfirmed_draft(item, exc=None):
+    """Preserve a draft and confirmed fragment IDs for manual review only."""
+    draft = redact_nonces(item)
+    retry = item.get("_retry") or {}
+    ids = retry.get("confirmed_message_ids") or []
+    if not isinstance(ids, list):
+        ids = []
+    ids = ids + list(getattr(exc, "sent_ids", []))
+    draft["_delivery"] = {
+        "status": "unconfirmed",
+        "error": type(exc).__name__ if exc else retry.get("error", "RetryWindowExpired"),
+        "confirmed_message_ids": list(dict.fromkeys(
+            str(mid) for mid in ids if _is_snowflake(mid))),
+        "failed_part": getattr(exc, "failed_part", retry.get("failed_part")),
+    }
+    return draft
+
+
 def _reject_outbox(rejects):
-    """Set malformed outbox items aside for the owner's review."""
+    """Set malformed or delivery-unconfirmed drafts aside for review."""
     kept = _read_json(OUTBOX_REJECTED_FILE, list) or []
     now = datetime.now(timezone.utc).isoformat()
     kept += [{"rejected_at": now, "reason": reason,
               "item": _scrub_nonces(item)} for item, reason in rejects]
-    atomic_write(OUTBOX_REJECTED_FILE, kept[-100:])
+    atomic_write(OUTBOX_REJECTED_FILE, kept[-100:], mode=0o600)
 
 
 def _log_latency(state, qid, picked, sent):
@@ -6732,6 +6937,11 @@ SEND_RETRY_SECS = 90
 OUTBOX_POISON_TRIES = 3
 
 
+def retry_expired(retry):
+    first = retry.get("first")
+    return isinstance(first, (int, float)) and time.time() - first >= SEND_RETRY_SECS
+
+
 def _retry_later(item, retry, exc, **keep):
     """After a failed send: schedule the next try in item["_retry"]
     (growing gaps; keep: more fields to carry) and say True, or False
@@ -6744,8 +6954,12 @@ def _retry_later(item, retry, exc, **keep):
     if now - first >= SEND_RETRY_SECS:
         return False
     n = retry.get("n", 0) + 1
+    delivery = unconfirmed_draft(item, exc)["_delivery"]
     item["_retry"] = dict(keep, first=first, n=n,
-                          next=now + min(30, 2 ** n))
+                          next=min(first + SEND_RETRY_SECS, now + min(30, 2 ** n)),
+                          error=delivery["error"],
+                          confirmed_message_ids=delivery["confirmed_message_ids"],
+                          failed_part=delivery["failed_part"])
     print(f"Send failed (attempt {n}; retrying, same nonce): {exc}",
           flush=True)
     return True
@@ -7175,6 +7389,14 @@ def process_outbox(state):
                   f"{reply_to!r}", flush=True)
             continue
         retry = item.get("_retry") or {}
+        if retry_expired(retry):
+            reason = "delivery unconfirmed after retry window (expired before send)"
+            print(f"Not retrying reply to {item.get('author')}: {reason}", flush=True)
+            rejects.append((unconfirmed_draft(item), reason))
+            _settle(state, item, "skipped", reason)
+            settled.append(item)
+            typing_clear(typing_keys)
+            continue
         if retry.get("next", 0) > time.time():
             remaining.append(item)  # waiting out the gap after a failure
             continue
@@ -7271,7 +7493,9 @@ def process_outbox(state):
             print(f"Giving up on reply to {item.get('author')} in "
                   f"{item.get('channel_name')} after "
                   f"{SEND_RETRY_SECS}s of send errors: {e}", flush=True)
-            _settle(state, item, "skipped", f"send failed: {e}"[:200])
+            reason = f"delivery unconfirmed after retry window ({type(e).__name__})"
+            rejects.append((unconfirmed_draft(item, e), reason))
+            _settle(state, item, "skipped", reason)
             settled.append(item)
 
     _OUTBOX_CURRENT["key"] = None
@@ -8567,8 +8791,11 @@ async def _gateway_run(token, inbox, status):
                             # main loop classifies and dedupes; the REST poll
                             # remains the gap-repair fallback.
                             m = pkt["d"]
+                            bid = (status.get("user") or {}).get("id")
+                            # A receipt is only an ID for an already-tracked
+                            # send; it does not widen guild message intake.
+                            gateway_send_receipt(m, bid)
                             if m.get("guild_id"):
-                                bid = (status.get("user") or {}).get("id")
                                 if not strict_guild_mention(m, bid):
                                     continue
                                 m = strict_guild_payload(m, bid)

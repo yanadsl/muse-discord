@@ -339,7 +339,8 @@ class SendDeletedReplyTarget(unittest.TestCase):
             return _FakeResp()
         with mock.patch.object(mod.urllib.request, "urlopen", fake_urlopen):
             mod.send_reply_with_files("123456789012345678", "hi",
-                                      [(path, "a.png")], reply_to, "n2")
+                                      [(path, "a.png")], reply_to,
+                                      "n2" if reply_to else "n3")
         body = seen[-1]
         start = body.index(b"\r\n\r\n") + 4
         return json.loads(body[start:body.index(b"\r\n", start)])
@@ -362,6 +363,7 @@ class SendDeletedReplyTarget(unittest.TestCase):
         self.assertEqual(payload["nonce"], "n2")
         payload = self._multipart_payload(mod, None)
         self.assertNotIn("message_reference", payload)
+        self.assertEqual(payload["nonce"], "n3")
         # The send nonce is pinned: a changed derivation would post
         # retried in-flight sends twice across an upgrade.
         self.assertEqual(mod.send_nonce("1", "2", ["a", "b"], 1),
@@ -377,7 +379,8 @@ class SendDeletedReplyTarget(unittest.TestCase):
         mod.CHANNELS[cid] = {"name": "general", "guild_id": sf()}
         # The monitor queued rid there (an outbox item answers an open
         # item, with its reply_nonce).
-        mod.queue_edit(add=[{"message_id": rid, "channel_id": cid}])
+        mod.queue_edit(add=[{"message_id": rid, "channel_id": cid,
+                             "privacy_mention_only": True}])
         with open(mod.OUTBOX_FILE, "w") as f:
             json.dump([signed(mod, st, {
                 "item": rid, "channel_id": cid, "reply_to": rid,
