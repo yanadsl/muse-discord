@@ -347,7 +347,8 @@ fi
 # Deferred items are not leased until a later wake.
 if [ "$nowner" -eq 0 ] && [ "$ncmd" -eq 0 ]; then
     member_item=$(printf '%s' "$due" | jq -c '[.[] | select(
-        .member_memory_scope? | type == "string")][:1]')
+        ((.member_memory_scope? | type == "string")
+         or ((.related_member_targets // []) | length > 0)))][:1]')
     if [ "$(printf '%s' "$member_item" | jq 'length')" -gt 0 ]; then
         due=$member_item
         ndue=1
@@ -420,7 +421,7 @@ else
     persona_args=(--argjson persona null)
 fi
 
-# Only the selected member's scope is copied into the wake payload.
+# Only the selected speaker and explicitly involved members are copied.
 # Use a file argument rather than passing the whole store in argv.
 memory_args=(--argjson mm '[{}]')
 if [ -e "$PKG_DIR/member_memory.json" ]; then
@@ -430,5 +431,44 @@ if [ -e "$PKG_DIR/member_memory.json" ]; then
         memory_args=(--argjson mm '[null]')
     fi
 fi
-payload=$(printf '%s' "$due" | jq -c "${persona_args[@]}" "${memory_args[@]}" --argjson now "$now" --argjson nonces "$nonces" --argjson cmds "$cmds" --argjson rn "$reply_nonces" '{count: length, persona: $persona, items: [.[] | {message_id, channel_id, channel_name, kind, author, author_id, content, media, documents, unviewable, history, may_generate, owner_command, reply_to, burst, burst_fragments, from_bot, bot_turns, participants, follow_up, settings, watches, reminder, proactive} + (if (.member_memory_scope? | type == "string") then (.member_memory_scope as $key | ($mm[0][$key] // {}) as $m | {member_memory: (if $m.disabled then [] else ($m.facts // []) end), member_recent: (if $m.disabled then [] else (($m.recent[.channel_id] // []) | map(select(.at <= $now and ($now - .at) < 172800)) | .[-16:]) end), member_memory_enabled: ($mm[0] != null and (.member_memory_eligible == true) and (($m.disabled // false) | not)), member_memory_command: .member_memory_command}) else {} end) + (if $nonces[.message_id] then {owner_dm_nonce: $nonces[.message_id]} else {} end) + (if .owner_command == true and $cmds[.message_id] then {owner_command_nonce: $cmds[.message_id]} else {} end) + (if $rn[.message_id] then {reply_nonce: $rn[.message_id]} else {} end)]}')
+payload=$(printf '%s' "$due" | jq -c "${persona_args[@]}" "${memory_args[@]}" --argjson now "$now" --argjson nonces "$nonces" --argjson cmds "$cmds" --argjson rn "$reply_nonces" '
+    def recent($m; $channel):
+        (($m.recent[$channel] // []) |
+         map(select(.at <= $now and ($now - .at) < 172800)) | .[-16:]);
+    def related($item):
+        if $item.kind == "mention" and $item.privacy_mention_only == true
+            and ($item.from_bot != true) and ($item.guild_id | type == "string")
+            and ($item.guild_id | tostring | test("^[1-9][0-9]{0,19}$"))
+        then [
+            ($item.related_member_targets // [])[:8][] |
+            select((.author_id | type == "string") and
+                   (.author_id | tostring | test("^[1-9][0-9]{0,19}$")) and
+                   .author_id != $item.author_id) |
+            . as $target |
+            ($mm[0][$item.guild_id + ":" + $target.author_id] // {}) as $m |
+            select(($m.disabled // false) | not) |
+            {author_id: $target.author_id, author: $target.author,
+             member_memory: ($m.facts // [])[-30:],
+             member_recent: recent($m; $item.channel_id)} |
+            select((.member_memory | length) > 0 or
+                   (.member_recent | length) > 0)
+        ] else [] end;
+    {count: length, persona: $persona, items: [.[] | {message_id, channel_id,
+         channel_name, kind, author, author_id,
+         content, media, documents, unviewable, history, may_generate,
+         owner_command, reply_to, burst, burst_fragments, from_bot, bot_turns,
+         participants, follow_up, settings, watches, reminder, proactive}
+        + (if (.member_memory_scope? | type == "string") then
+            (.member_memory_scope as $key | ($mm[0][$key] // {}) as $m |
+             {member_memory: (if $m.disabled then [] else ($m.facts // []) end),
+              member_recent: (if $m.disabled then [] else recent($m; .channel_id) end),
+              member_memory_enabled: ($mm[0] != null and
+                  (.member_memory_eligible == true) and (($m.disabled // false) | not)),
+              member_memory_command: .member_memory_command})
+          else {} end)
+        + (related(.) | if length > 0 then {related_member_memory: .} else {} end)
+        + (if $nonces[.message_id] then {owner_dm_nonce: $nonces[.message_id]} else {} end)
+        + (if .owner_command == true and $cmds[.message_id] then {owner_command_nonce: $cmds[.message_id]} else {} end)
+        + (if $rn[.message_id] then {reply_nonce: $rn[.message_id]} else {} end)
+    ]}')
 wake "muse-discord mentions pending" "$payload"

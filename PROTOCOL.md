@@ -98,7 +98,7 @@ an item no longer in the queue is refused. Item fields:
 | `media` | Viewable media, downloaded: `[{path, content_type, source}]`; video and GIFs as sampled frames (`source` starts with `video-frame:`) |
 | `documents` | Extracted attachment text: `[{name, content_type, text}]` (truncated) |
 | `unviewable` | Attachments that could not be made viewable |
-| `history` | Up to 8 channel messages before the trigger: `[{id, author, author_id, bot, webhook?, display?, text, ts}]`, text cut to 300 characters |
+| `history` | Guilds: up to 30 same-channel explicit Reply ancestors, oldest first, text cut to 2000 characters. DMs: up to 8 preceding messages, text cut to 300 characters. |
 | `may_generate` | Generation permission (Generation) |
 | `owner_command` | True only when stamped from an owner's verified id (Owner commands) |
 | `burst`, `burst_fragments` | A coalesced burst: `[{message_id, content, timestamp}]` |
@@ -106,12 +106,22 @@ an item no longer in the queue is refused. Item fields:
 | `from_bot` | The author is another bot (allowed by `who.bots: when-addressed`) |
 | `bot_turns` | Bot messages in a row in the channel (last 12), up to the trigger, since a human spoke (0 for humans) |
 | `participants` | `[{name, display?, id, bot, you?}]`; address them as `<@id>` |
+| `member_memory_scope` | The current non-owner guild member's server/member key; used by the hook, not passed to the worker |
+| `related_member_targets` | Up to 8 verified other human member IDs/names from the explicit mentions or Reply chain; queue-only, resolved within the triggering guild |
 | `queued_at` | Epoch seconds: typing stops 3 minutes after it; latency is measured from it |
 | `follow_up` | Only the follow-up window queued it (Follow-ups) |
 | `settings` | The settings card (The settings card) |
 | `watches` | On `mention` / `dm` items: the author's reminders and watches (What the worker sees) |
 | `reminder` | On `reminder` / `watch-met` items: what came due (Fires) |
 | `proactive` | On `proactive` items: the slot (Unprompted messages) |
+
+For guild memory, the wake hook attaches the speaker's `member_memory`
+and `member_recent` as before. It attaches `related_member_memory` for
+other selected members with nonempty, enabled records: an array of
+`{author_id, author, member_memory, member_recent}`. Facts are scoped
+to the triggering guild and recent turns to its channel, with the same
+48-hour/16-turn limits. These contexts are read-only: no cross-member
+write or raw store read is allowed. Memory-bearing items wake alone.
 
 ### reply_outbox.json (worker -> monitor)
 
@@ -380,7 +390,13 @@ and it is bound to the owner's own run and words:
   and the secret filter on everything the bot sends.
 - **Prompt-only on Muse**: the worker's tool limits. The prompt allows
   the outbox append, `bin/discord-api.py` per its rules, the persona
-  file and the run's own media, never `reply_queue.json` (every open
+  file and the run's own media, and native web search, fetch and full
+  browser tools. This fork permits ordinary guild members to invoke the
+  existing signed-in browser and request site actions, including changes
+  to accounts; consequential actions require requester confirmation.
+  Browser access is intentionally shared with channel members and is not
+  enforced or isolated by the Discord monitor. It never authorizes reading
+  `reply_queue.json` (every open
   item's text, other people's DMs included). But every Muse session
   (the main chat, hook workers, scheduled runs) runs as root on the same
   machine, with no per-session tool limit. A worker can read the token
@@ -400,8 +416,10 @@ and it is bound to the owner's own run and words:
   `e2e/claude_worker.py` gives the worker Bash for the outbox append
   and the tool only (no pipes, redirections or expansions), and Read
   for the persona and the current wake's media and generated files
-  only. A runtime that can enforce the same per-session limits makes
-  the prompt-only rules real.
+  only. The offline harness does not supply Muse's native web or browser
+  tools. A runtime that can enforce the same per-session limits makes
+  the prompt-only rules real (with the explicitly authorized native
+  browser tools enabled for the reply worker).
 
 ## Monitor records
 

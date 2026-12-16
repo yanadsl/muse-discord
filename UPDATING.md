@@ -19,7 +19,7 @@ Never discard these; updates never need to overwrite them:
 - custom plugins: their own folders under `plugins/` (untracked);
 - `worker-prompt.md` (rendered, untracked) and the registered hooks;
 - runtime state: `state.json`, `mention_ledger.json`, `watches.json`,
-  `proactive.json`, the queue and outbox, logs.
+  `proactive.json`, `member_memory.json`, the queue and outbox, logs.
 
 Any other tracked file the owner (or you for them) edited is a
 **local modification** (step 3b). Steer new customizations to
@@ -139,6 +139,11 @@ offers only releases, skipping any HEAD already contains.
   changes inside a seam, apply them to `worker-prompt.md` again. A wake
   hook that still carries the whole prompt inline (from before the
   renderer) gets the short wake prompt from SETUP.md step 5 instead.
+  This fork now authorizes the reply worker to use the existing signed-in
+  Muse browser on behalf of all members who can invoke the bot. Enable
+  the native search, fetch and browser tools in that worker chat if the
+  runtime supports them. Ensure the owner understands the shared-account
+  implications before using the updated worker in a public channel.
 - **Hooks**: every hook in SETUP.md step 5's table must be
   registered: register any that is missing, as the table says, and
   remove an old scheduler entry for `watchdog.sh` once

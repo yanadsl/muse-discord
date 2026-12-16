@@ -136,6 +136,17 @@ chat only web search and fetch and one command, by exact prefix:
 `python3 <pkg>/bin/watch-report.py ` (with a `.venv`:
 `<pkg>/.venv/bin/python3 <pkg>/bin/watch-report.py `).
 
+For the `hooks/mention-watch.sh` worker chat, enable Muse's native web
+search, fetch and browser tools (including interactive website actions and
+the existing signed-in browser profile). The owner of this fork authorizes
+every member who can invoke the bot to use that browser state and those
+accounts. Tell the owner and channel members that this shares browser access
+with the entire channel; use this only with people the owner trusts. Keep
+the other worker tools restricted to those in its rendered prompt. If the
+runtime has no browser tool or will not expose it to the worker chat, the
+worker must report that limitation, not substitute an arbitrary shell
+command. The web watch checker stays read-only and separate.
+
 The scripts find the package from their own location (set
 `MUSE_DISCORD_DIR` if the runtime copies them). A runtime without hooks
 runs a poller per row (PROTOCOL.md is the contract), or cron for the

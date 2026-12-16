@@ -3451,6 +3451,7 @@ MEMBER_MEMORY_FILE = os.path.join(BASE_DIR, "member_memory.json")
 MEMBER_MEMORY_MAX_FACTS = 30
 MEMBER_MEMORY_ROUNDS = 16
 MEMBER_MEMORY_TTL = 172800
+MEMBER_MEMORY_MAX_RELATED = 8
 
 
 def member_memory_scope(gid, uid):
@@ -3459,6 +3460,46 @@ def member_memory_scope(gid, uid):
     if str(uid) in OWNER_USER_IDS:
         return None
     return str(gid) + ":" + str(uid)
+
+
+def related_member_targets(gid, msg, chain):
+    """Select other members from verified Discord mentions and Reply ancestors.
+
+    Direct mentions take priority over the nearest ancestors. Never accept
+    raw text, forwarded snapshots, other guilds, or the owner's private memory.
+    """
+    if not _is_snowflake(gid):
+        return []
+    if msg.get("guild_id") and str(msg["guild_id"]) != str(gid):
+        return []
+    seen = {str(_who(msg).get("id")), str(BOT_ID)}
+    result = []
+
+    def add(uid, name, bot):
+        if not _is_snowflake(uid):
+            return
+        uid = str(uid)
+        if uid in seen or bot or not member_memory_scope(gid, uid):
+            return
+        seen.add(uid)
+        result.append({"author_id": uid, "author": name or "?"})
+
+    for person in msg.get("mentions") or []:
+        if isinstance(person, dict):
+            add(person.get("id"), person.get("username"),
+                person.get("bot") or person.get("system"))
+    for parent in reversed(chain):
+        add(parent.get("author_id"), parent.get("author"), parent.get("bot"))
+    return result[:MEMBER_MEMORY_MAX_RELATED]
+
+
+def has_third_party_context(msg, chain):
+    """Do not save a reply (which may use someone else's memory) as the
+    speaker's short-term history, even if the third party has opted out."""
+    own = {str(_who(msg).get("id")), str(BOT_ID)}
+    return (any(str(p.get("id")) not in own
+                for p in msg.get("mentions") or [] if isinstance(p, dict))
+            or any(str(h.get("author_id")) not in own for h in chain))
 
 
 def member_memory_command(content):
@@ -6304,17 +6345,22 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
         item["reply_to"] = reply_ctx
         item["follow_up"] = False
         item["privacy_mention_only"] = True
+        gid = guild_id or msg.get("guild_id")
+        # Only explicit human invocations may bring other members' public
+        # context into this wake. The hook resolves all scopes in this guild.
+        item["guild_id"] = gid
+        item["related_member_targets"] = (
+            related_member_targets(gid, msg, chain)
+            if not from_bot and not msg.get("webhook_id") else [])
         key = None if from_bot or msg.get("webhook_id") else member_memory_scope(
-            guild_id or msg.get("guild_id"), author_id)
+            gid, author_id)
         if key:
-            item["guild_id"] = guild_id or msg.get("guild_id")
             item["member_memory_scope"] = key
             item["member_memory_eligible"] = not (
                 is_forwarded(msg) or msg.get("attachments") or msg.get("embeds"))
             item["member_recent_eligible"] = (
                 item["member_memory_eligible"] and not media and not documents
-                and not any(str(h.get("author_id")) not in
-                            (str(author_id), str(BOT_ID)) for h in chain))
+                and not has_third_party_context(msg, chain))
             command = member_memory_command(content) if item["member_memory_eligible"] else None
             if command:
                 item["member_memory_command"] = member_memory_control(

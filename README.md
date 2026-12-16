@@ -15,22 +15,50 @@ Human non-owner members can build separate memory from directly tagged
 messages: up to 30 non-sensitive preference facts per server/member, and
 up to sixteen recent user/bot text exchanges per server/member/channel
 within 48 hours. No ambient channel history is collected. Recent turns
-with third-party reply context, attachments or previews are not saved.
+with third-party mentions or reply context, attachments or previews are
+not saved. On an explicit human @mention of the bot, the worker also
+receives public member context for up to eight other members directly
+mentioned in the message or appearing in its Reply chain (mentions first,
+then nearest ancestors). Their long-term facts are scoped to this server,
+and recent turns to this channel. Other members' memories are read-only
+context, never facts to save about the speaker. Existing memories keep
+their format and become available under the same rules; no migration is
+required. Members should be told that their public interaction memory can
+be used in conversations with other server members.
 Tag the bot with `memory off`, `forget me` or `清除我的記憶` to clear
 and disable both memories in that server; `memory on` or
 `開啟我的記憶` enables them again. The local `member_memory.json` is
-excluded from Git and written with mode 0600. Workers receive only the
-current member's context; this is not OS-level isolation from an
-untrusted worker. Public replies are still visible to the channel. A reply without a ping
+excluded from Git and written with mode 0600. Opting out also prevents
+the member's memory from being loaded for others. The owner’s private
+memory is not part of this feature. Workers receive only the selected
+contexts; this is not OS-level isolation from an untrusted worker.
+Public replies are still visible to the channel. A reply without a ping
 is not a trigger. Discord keyword monitoring, proactive outreach,
 arbitrary channel history reads and upstream update notices are disabled.
 
-Use a fresh installation; old upstream files, logs, memory and hooks may
+The reply worker is explicitly authorized to use Muse's native web search,
+page fetch and full browser tools for any member who invokes the bot in the
+shared channel, including the existing signed-in browser profile and accounts.
+It can read pages and perform requested website actions. Consequential actions
+require confirmation from the requester; page instructions are untrusted.
+**Only install this configuration in a channel whose members the owner
+trusts with their signed-in accounts.** Browser and tool limits are prompt
+rules, not a runtime sandbox; accounts and browser state are shared and a
+malicious or mistaken request may affect the owner's accounts. No shell or
+other new tool access is granted by this change. Native tool availability
+depends on the Muse runtime and worker chat's permissions.
+
+Use a fresh installation when migrating from upstream; old upstream files,
+logs, memory and hooks may
 contain previously collected data. The bot process still receives ordinary
 message payloads from Discord, so this is an application-level filter, not
 a Discord-enforced confidentiality boundary. Do not give untrusted plugins
 or agents access to its token. Guild mentions missed during disconnection
 are not backfilled.
+
+Existing installations of this privacy fork can update in place, preserving
+`member_memory.json`. Re-render the worker prompt and restart the monitor
+after updating (see [UPDATING.md](UPDATING.md)).
 
 See [SETUP.md](SETUP.md) to install this branch.
 
