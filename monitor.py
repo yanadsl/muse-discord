@@ -3486,7 +3486,8 @@ def member_memory_control(key, command, mid):
         if int(rec.get("control_id") or 0) >= int(mid):
             return "off" if rec.get("disabled") else "on"
         db[key] = {"disabled": command == "off", "control_id": str(mid),
-                   "facts": [], "recent": {}}
+                   "facts": [] if command == "off" else rec.get("facts", []),
+                   "recent": {} if command == "off" else rec.get("recent", {})}
         atomic_write(MEMBER_MEMORY_FILE, db, mode=0o600)
         return command
     except Exception as e:
