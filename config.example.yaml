@@ -31,9 +31,9 @@ token_from: ~/.config/muse-discord/bot_token
 presence:
   status: ""              # a line shown under the bot's name; "" = none
 updates:
-  notify: on              # DM you when a new version is out: on or off
+  notify: off              # DM you when a new version is out: on or off
 telemetry:
-  usage_stats: on         # anonymous daily usage counts to the maintainer
+  usage_stats: off         # anonymous daily usage counts to the maintainer
                           # (no names, ids or messages): on or off.
                           # `bin/telemetry.py show` prints a report.
 memory:
@@ -117,7 +117,7 @@ dms:
 # --- All servers, including ones it joins later -------------------
 all_servers:
   who:
-    replies: conversational
+    replies: when-addressed
                           # when-addressed: answers an @mention or a
                           #   reply to the bot.
                           # conversational: also answers the person it
