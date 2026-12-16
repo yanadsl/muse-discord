@@ -1,3 +1,27 @@
+## Discord media downloads in Muse's fake-IP DNS environment
+
+If the monitor rejects a Discord CDN attachment as non-public and you
+have verified that your trusted runtime DNS maps official Discord hosts
+to synthetic 198.18.0.0/15 addresses, explicitly enable compatibility
+in the installation directory:
+
+```sh
+cd ~/muse-discord
+touch .allow-discord-fake-ip
+```
+
+Requires curl. The exception applies only to exact cdn.discordapp.com
+and media.discordapp.net HTTPS attachment URLs on port 443, whose DNS
+answers are all in the synthetic range. TLS hostname/certificate
+validation remains enabled, the checked addresses are passed to curl,
+and redirects and urllib fallback are forbidden for synthetic addresses.
+Other non-public addresses and other hosts remain rejected. This trusts
+the operator's synthetic DNS/egress proxy; it is not equivalent to
+verifying a real public origin IP. Disable with
+`rm .allow-discord-fake-ip`. No restart is required for the marker itself,
+but restart after updating monitor.py. Never enable this on an untrusted
+network. File-size limits still apply.
+
 ## Privacy fork: intermittent mentions
 
 This fork never polls guild history. A lost Gateway event during a

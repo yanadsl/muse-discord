@@ -62,3 +62,6 @@ __pycache__/
 
 # Cloudflare's wrangler CLI (telemetry/worker)
 .wrangler/
+
+# Local operator opt-in for trusted synthetic Discord DNS
+.allow-discord-fake-ip

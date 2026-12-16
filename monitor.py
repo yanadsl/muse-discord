@@ -5182,17 +5182,18 @@ def _fetch_complete(url, max_bytes, timeout, kind):
     hop = url
     try:
         for _ in range(FETCH_MAX_REDIRECTS + 1):
-            addrs = _fetch_addrs(hop)
+            addrs = _fetch_addrs(hop, allow_fake=(hop == url))
             if not addrs:
                 print("Refusing %s download from %s: not https, not an "
                       "allowlisted media host, or not a public address" %
                       (kind, hop[:120]), flush=True)
                 return None, None
+            synthetic = any(is_discord_fake_ip(a) for a in addrs)
             p = urllib.parse.urlparse(hop)
             pin = "%s:%d:%s" % (p.hostname, p.port or 443, ",".join(
                 "[%s]" % a if ":" in a else a for a in addrs))
             r = subprocess.run(
-                ["curl", "-sS", "-f", "--proto", "=https", "--resolve", pin,
+                ["curl", "-q", "-sS", "-f", "--proto", "=https", "--resolve", pin,
                  "--max-time", str(timeout),
                  "--max-filesize", str(max_bytes), "-A", ua,
                  "-w", "\n%{http_code}\n%{content_type}\n%{redirect_url}",
@@ -5202,11 +5203,15 @@ def _fetch_complete(url, max_bytes, timeout, kind):
                 print("curl %s download failed: %s" %
                       (kind, r.stderr.decode(errors="replace")[:150]),
                       flush=True)
+                if synthetic:
+                    return None, None
                 break
             body, code, ctype, nxt = r.stdout.rsplit(b"\n", 3)
             code = code.decode(errors="replace").strip()
             nxt = nxt.decode(errors="replace").strip()
             if code.startswith("3") and nxt:
+                if synthetic:
+                    return None, None  # no redirects in fake-IP mode
                 hop = nxt
                 continue
             ctype = ctype.decode(errors="replace").split(";")[0].strip().lower()
@@ -5214,6 +5219,8 @@ def _fetch_complete(url, max_bytes, timeout, kind):
                 return bytes(body), ctype
             print("curl %s download failed: HTTP %s" % (kind, code),
                   flush=True)
+            if synthetic:
+                return None, None
             break
         else:
             print("curl %s download failed: more than %d redirects" %
@@ -5223,6 +5230,7 @@ def _fetch_complete(url, max_bytes, timeout, kind):
         pass  # no curl installed; fall through to urllib
     except Exception as e:
         print("curl %s download failed: %s" % (kind, e), flush=True)
+    # Path 2: urllib only for public addresses; never use it for fake IPs.
     # Path 2: urllib with length verification + Range resume. HTTP errors
     # raise; redirects go through _FetchRedirectHandler's checks.
     if not _fetch_addrs(url):
@@ -5395,7 +5403,37 @@ def embed_host_allowed(url):
                for s in EMBED_MEDIA_HOST_SUFFIXES)
 
 
-def _fetch_addrs(url):
+# Opt-in only for an operator-confirmed synthetic DNS environment.
+# Exact Discord CDN attachment paths, never arbitrary embed hosts.
+DISCORD_FAKE_IP_FLAG = os.path.join(BASE_DIR, ".allow-discord-fake-ip")
+DISCORD_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def discord_fake_ip_attachment(url):
+    """Narrow exception for genuine Discord CDN attachment URLs."""
+    try:
+        p = urllib.parse.urlsplit(url)
+        return (p.scheme == "https"
+                and p.hostname in ("cdn.discordapp.com", "media.discordapp.net")
+                and p.netloc in (p.hostname, p.hostname + ":443")
+                and not p.fragment
+                and re.fullmatch(r"/(?:attachments|ephemeral-attachments)/[0-9]+/[0-9]+/[^/]+", p.path)
+                is not None
+                and not any(x in urllib.parse.unquote(p.path)
+                            for x in ("\\", "\x00", "\r", "\n", "/../", "/./"))
+                and not re.search(r"%2f|%5c|%00", p.path, re.I))
+    except (ValueError, TypeError):
+        return False
+
+
+def is_discord_fake_ip(addr):
+    try:
+        return ipaddress.ip_address(addr) in DISCORD_FAKE_IP_NET
+    except ValueError:
+        return False
+
+
+def _fetch_addrs(url, *, allow_fake=False):
     """The addresses a media fetch of url may connect to, or None when it
     must not be fetched at all: not https, not an allowlisted media host,
     unresolvable, or resolving to ANY non-public address (private,
@@ -5405,7 +5443,8 @@ def _fetch_addrs(url):
         port = p.port or 443
     except ValueError:
         return None
-    if p.scheme != "https" or not embed_host_allowed(url):
+    if (p.scheme != "https" or not embed_host_allowed(url)
+            or p.username is not None or p.password is not None or port != 443):
         return None
     try:
         infos = socket.getaddrinfo(p.hostname, port,
@@ -5419,9 +5458,15 @@ def _fetch_addrs(url):
         except ValueError:
             return None
         if not ip.is_global or ip.is_multicast:
-            return None
+            if not (allow_fake and is_discord_fake_ip(str(ip))):
+                return None
         if str(ip) not in addrs:
             addrs.append(str(ip))
+    if any(is_discord_fake_ip(a) for a in addrs):
+        if not (allow_fake and os.path.isfile(DISCORD_FAKE_IP_FLAG)
+                and discord_fake_ip_attachment(url)
+                and all(is_discord_fake_ip(a) for a in addrs)):
+            return None
     return addrs or None
 
 
