@@ -19,7 +19,7 @@ See [SETUP.md](SETUP.md) to install this branch.
 
 ---
 
-# Muse Discord Bot [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/cXbypzJFu) [![CI](https://github.com/yanadsl/muse-discord/tree/privacy-mention-only/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cszach/muse-discord/actions/workflows/ci.yml)
+# Muse Discord Bot [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/cXbypzJFu) [![CI](https://github.com/yanadsl/muse-discord/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cszach/muse-discord/actions/workflows/ci.yml)
 
 ![Discord wordmark next to Muse's mascot Jolly holding Wumpus, Discord's mascot](banner.png)
 
