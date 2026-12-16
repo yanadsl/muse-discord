@@ -1,3 +1,19 @@
+## Privacy fork: intermittent mentions
+
+This fork never polls guild history. A lost Gateway event during a
+non-resumable disconnect cannot be recovered from channel history.
+Check monitor.log for "Gateway received @mention <message_id>",
+"Staged mention", "Queued mention", heartbeat reconnects and ingress
+retries. A mention ledger entry with "no reply (worker's call)" means
+the worker chose not to respond; "settings:" or "quarantined" means
+an existing permission/safety gate declined the message. Check
+/settings → Why no reply? for the same information.
+
+For a direct test run `python3 bin/doctor.py --wait-mention 60` and send
+a fresh @mention. Do not share bot tokens, nonces, raw message content
+or private logs. The diagnostic result and message ID are sufficient
+to narrow down the failure.
+
 # TROUBLESHOOTING.md: when muse-discord misbehaves
 
 For the owner's Muse. Start with `python3 bin/doctor.py --no-dm`: it

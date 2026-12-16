@@ -4446,10 +4446,11 @@ def flush_pending(state, queue, force=False):
                           flush=True)
                     del pending[key]
                 else:
-                    entry["next_try"] = now + 300
+                    delay = min(30, 2 ** entry["tries"] * 5)
+                    entry["next_try"] = now + delay
                     print(f"Enqueue failed for burst in "
                           f"{entry['channel_name']}; retry "
-                          f"{entry['tries']}/3 in 5 min.", flush=True)
+                          f"{entry['tries']}/3 in {delay}s.", flush=True)
     return flushed
 
 
@@ -8039,6 +8040,11 @@ async def _gateway_heartbeat(ws, interval_secs, status):
     try:
         while True:
             await asyncio.sleep(interval_secs)
+            if status.get("heartbeat_pending"):
+                print("Gateway heartbeat ACK missing; reconnecting.", flush=True)
+                await ws.close(code=4000, reason="heartbeat ACK timeout")
+                return
+            status["heartbeat_pending"] = True
             await ws.send(json.dumps({"op": 1, "d": status.get("seq")}))
     except asyncio.CancelledError:
         pass
@@ -8077,6 +8083,7 @@ async def _gateway_run(token, inbox, status):
                                        "device": "muse-discord"},
                     }}))
                 status["connected"] = True
+                status["heartbeat_pending"] = False
                 backoff = 5
                 hb = asyncio.create_task(
                     _gateway_heartbeat(ws, hb_interval, status))
@@ -8086,7 +8093,11 @@ async def _gateway_run(token, inbox, status):
                         op = pkt.get("op")
                         if pkt.get("s") is not None:
                             status["seq"] = pkt["s"]
+                        if op == 11:     # heartbeat ACK
+                            status["heartbeat_pending"] = False
+                            continue
                         if op == 1:      # Discord wants a heartbeat now
+                            status["heartbeat_pending"] = True
                             await ws.send(json.dumps(
                                 {"op": 1, "d": status.get("seq")}))
                             continue
@@ -8168,6 +8179,9 @@ async def _gateway_run(token, inbox, status):
                                     continue
                                 m = strict_guild_payload(m)
                             inbox.put(m)
+                            if m.get("guild_id"):
+                                print(f"Gateway received @mention {m['id']} "
+                                      f"in channel {m['channel_id']}.", flush=True)
                             status["last_event"] = time.time()
                             wake = status.get("wake")
                             if wake is not None:
@@ -8234,11 +8248,18 @@ def drain_gateway(state, inbox, channels):
     (see note_gateway_seen). Messages from servers outside a non-empty
     bot.guild_ids are ignored."""
     mentions, dms = [], []
+    # Only already-filtered @mentions are retried; never poll a channel.
+    retries = state.setdefault("guild_ingress_retry", {})
+    now = time.time()
+    due = iter([v["message"] for v in retries.values()
+                if v.get("next", 0) <= now])
     while True:
-        try:
-            m = inbox.get_nowait()
-        except pyqueue.Empty:
-            break
+        m = next(due, None)
+        if m is None:
+            try:
+                m = inbox.get_nowait()
+            except pyqueue.Empty:
+                break
         if "_guild_event" in m:
             on_guild_event(state, m["_guild_event"])
             continue
@@ -8256,51 +8277,82 @@ def drain_gateway(state, inbox, channels):
         if not cid:
             continue
         if m.get("guild_id") and not strict_guild_mention(m):
+            retries.pop(str(m.get("id")), None)
             continue
         # Recorded even when the poll got here first: the burst holding
         # this message needs to know when its author last spoke.
         note_activity(cid, _who(m).get("id"), m["id"])
-        last = state["last_seen"].get(cid)
-        if last and int(m["id"]) <= int(last):
-            continue  # the poll loop already handled it
-        if gateway_seen(state, cid, m["id"]):
-            continue  # delivered twice (e.g. replayed on resume)
         gid = m.get("guild_id")
+        last = state["last_seen"].get(cid)
+        # For guilds there is no REST watermark: only exact message IDs
+        # are duplicates. Late/replayed older mentions can still be new.
+        if last and (m["id"] == last if gid else int(m["id"]) <= int(last)):
+            retries.pop(str(m["id"]), None)
+            continue
+        if gateway_seen(state, cid, m["id"]):
+            retries.pop(str(m["id"]), None)
+            continue
         if gid and GUILD_ALLOWLIST and gid not in GUILD_ALLOWLIST:
+            retries.pop(str(m["id"]), None)
             continue  # bot.guild_ids: other servers are ignored entirely
         if gid:
-            info = channels.get(cid)
-            if info is None:
-                # Channel/thread discovery hasn't registered yet: resolve it
-                # once via the API so the message isn't missed. A failure
-                # (e.g. 403 private channel) skips it here only; last_seen
-                # is untouched, so the REST poll can still pick it up.
-                try:
+            mid = str(m["id"])
+            try:
+                info = channels.get(cid)
+                if info is None:
                     ch = api_get(f"/channels/{cid}")
-                except Exception:
-                    continue
-                if not ch or not ch.get("id"):
-                    continue
-                g = ch.get("guild_id") or gid
-                info = {"name": ch.get("name") or "?",
-                        "guild_id": g,
-                        "guild_name": (GUILDS.get(g) or {}).get("name") or g,
-                        "can_send": None,
-                        "thread": ch.get("type") in _THREAD_TYPES,
-                        "parent_id": ch.get("parent_id"),
-                        "private": ch.get("type") == 12}
-                if not info["thread"] and ch.get("parent_id"):
-                    CHANNEL_CATEGORY[cid] = ch["parent_id"]
-                if not info["thread"]:  # watches: who can read it
-                    _CHANNEL_OVERWRITES[cid] = \
-                        ch.get("permission_overwrites") or []
-                channels[cid] = info
-            cname = channel_display(info)
-            note_gateway_seen(state, cid, m["id"])
-            kind = classify_message(state, m, cname, gid)
-            if kind:
-                stage_found(state, m, cname, gid, kind)
-                mentions.append((m, cname, gid, kind))
+                    if not ch or not ch.get("id"):
+                        raise RuntimeError("channel metadata unavailable")
+                    if ch.get("guild_id") != gid:
+                        raise ValueError("channel guild mismatch")
+                    info = {"name": ch.get("name") or "?",
+                            "guild_id": gid,
+                            "guild_name": (GUILDS.get(gid) or {}).get("name") or gid,
+                            "can_send": None,
+                            "thread": ch.get("type") in _THREAD_TYPES,
+                            "parent_id": ch.get("parent_id"),
+                            "private": ch.get("type") == 12}
+                    if not info["thread"] and ch.get("parent_id"):
+                        CHANNEL_CATEGORY[cid] = ch["parent_id"]
+                    if not info["thread"]:
+                        _CHANNEL_OVERWRITES[cid] = \
+                            ch.get("permission_overwrites") or []
+                    channels[cid] = info
+                cname = channel_display(info)
+                # A live Gateway event is evidence that the bot received
+                # this message in the guild. Do not set an unknown join
+                # watermark to a later local wall-clock time and lose it.
+                if gid not in state.get("guild_joined", {}):
+                    first = state.setdefault("guild_first_seen", {})
+                    ts = _snowflake_ts(mid)
+                    first[gid] = min(first.get(gid, ts), ts)
+                kind = classify_message(state, m, cname, gid)
+                if kind:
+                    stage_found(state, m, cname, gid, kind)
+                    mentions.append((m, cname, gid, kind))
+                # Record only AFTER classification/staging succeeded.
+                ids = state.setdefault("gw_seen", {}).setdefault(cid, [])
+                if mid not in ids:
+                    ids.append(mid)
+                    del ids[:-GW_SEEN_PER_CHANNEL]
+                retries.pop(mid, None)
+            except Exception as e:
+                tries = retries.get(mid, {}).get("tries", 0) + 1
+                if getattr(e, "code", None) in (403, 404) or tries >= 5:
+                    retries.pop(mid, None)
+                    ledger_record(mid, "skipped", "guild ingress failed",
+                                  channel_id=cid,
+                                  author_id=_who(m).get("id"))
+                    print(f"Guild mention {mid}: ingress failed "
+                          f"({type(e).__name__}, attempts={tries}).", flush=True)
+                else:
+                    retries[mid] = {"message": strict_guild_payload(m),
+                                    "tries": tries,
+                                    "next": time.time() + min(60, 2 ** tries)}
+                    print(f"Guild mention {mid}: ingress retry {tries} "
+                          f"({type(e).__name__}).", flush=True)
+                # A single failing event must not block the other mentions.
+                continue
         else:
             # DM event (no guild_id). The DM settings decide whose DMs
             # are even read (dm_sender_allowed): under the default
