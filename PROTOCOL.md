@@ -184,6 +184,11 @@ may be mid-write), then moved to the rejected file whole.
   recent history is rewritten to a real `<@id>`. Sends allow only user
   mentions and the reply ping (`allowed_mentions`): role, `@everyone`
   and `@here` pings never go out, and those words are neutralized.
+- **Link previews**: ordinary bot replies (including file captions), and
+  the owner-command `post`, `thread` and `edit` operations set Discord's
+  `SUPPRESS_EMBEDS` flag. URLs stay clickable, but automatic rich link
+  previews are hidden. Attachments are still uploaded normally. No prior
+  messages are edited just to suppress their previews.
 - **Length**: the last part is trimmed (or dropped) toward
   `engine.max_reply_chars` in all, and each part is clamped to
   Discord's 2000 characters after every rewrite.

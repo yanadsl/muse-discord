@@ -81,6 +81,7 @@ API = "https://discord.com/api/v10"
 TIMEOUT = 30
 # Messages may ping users (<@id>), never roles or @everyone/@here.
 ALLOWED_MENTIONS = {"parse": ["users"]}
+SUPPRESS_EMBEDS = 1 << 2  # keep links clickable without previews
 
 
 def snowflake(value):
@@ -434,7 +435,8 @@ def cmd_post(args):
     cid, text = snowflake(args[0]), args[1]
     guard_target(cid)
     m = api("POST", f"/channels/{cid}/messages",
-            {"content": scrub(text), "allowed_mentions": ALLOWED_MENTIONS})
+            {"content": scrub(text), "flags": SUPPRESS_EMBEDS,
+             "allowed_mentions": ALLOWED_MENTIONS})
     print(f"posted message {m['id']}")
 
 
@@ -456,6 +458,7 @@ def cmd_thread(args):
         scrub(part)
     payload = {"name": title,
                "message": {"content": text,
+                           "flags": SUPPRESS_EMBEDS,
                            "allowed_mentions": ALLOWED_MENTIONS},
                "auto_archive_duration": 1440}
     guard_target(forum_id)
@@ -505,7 +508,8 @@ def cmd_edit(args):
     if (m.get("author") or {}).get("id") != bot_id():
         raise SystemExit("Refusing: that message was not sent by the bot.")
     api("PATCH", f"/channels/{cid}/messages/{mid}",
-        {"content": scrub(text), "allowed_mentions": ALLOWED_MENTIONS})
+        {"content": scrub(text), "flags": (m.get("flags") or 0) | SUPPRESS_EMBEDS,
+         "allowed_mentions": ALLOWED_MENTIONS})
     print(f"edited {mid}")
 
 

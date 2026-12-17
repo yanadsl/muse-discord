@@ -4972,6 +4972,7 @@ def send_nonce(channel_id, reply_to, parts, index):
 # @everyone or @here, whatever the text says; the zero-width rewrite in
 # sanitize_reply is a second layer, not the only one.
 SEND_ALLOWED_MENTIONS = {"parse": ["users"], "replied_user": True}
+SUPPRESS_EMBEDS = 1 << 2  # Discord: keep links clickable without previews
 DISCORD_MAX_CHARS = 2000  # Discord's hard per-message content limit
 
 
@@ -4997,6 +4998,7 @@ def send_reply(channel_id, text, reply_to=None, nonce=None,
                components=None, mentions=None):
     text = guard_outgoing({"content": text}, channel_id)["content"]
     data = {"content": text,
+            "flags": SUPPRESS_EMBEDS,
             "allowed_mentions": mentions or SEND_ALLOWED_MENTIONS}
     if components:
         data["components"] = components
@@ -5235,6 +5237,7 @@ def send_reply_with_files(channel_id, text, files, reply_to=None,
                     "data": [b.decode("latin-1") for b in blobs],
                     "files": [fname for _, fname in files]}, channel_id)
     payload = {"content": text,
+               "flags": SUPPRESS_EMBEDS,
                "allowed_mentions": mentions or SEND_ALLOWED_MENTIONS}
     if reply_to:
         payload["message_reference"] = reply_reference(reply_to)
